@@ -32,6 +32,6 @@ jobs:
     - name: apt-get update
       run:  sudo apt-get update
     - name: Install dependencies
-      run:  sudo apt-get install -y libsoapysdr-dev libjack-dev libasound-dev libpipewire-0.3-dev
+      run:  sudo apt-get install -y libsoapysdr-dev libjack-dev libasound-dev libpipewire-0.3-dev protobuf-compiler libprotobuf-dev
     - name: Run tickbox
       run: NODIFF=true tickbox --dir tickbox/pre-commit --disable-tui --max-concurrency=1

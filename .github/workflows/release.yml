@@ -76,7 +76,7 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsoapysdr-dev libjack-dev libasound-dev libpipewire-0.3-dev
+          sudo apt-get install -y libsoapysdr-dev libjack-dev libasound-dev libpipewire-0.3-dev protobuf-compiler libprotobuf-dev
 
       - name: Run release
         id: release
