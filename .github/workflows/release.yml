@@ -61,7 +61,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cargo install
-        run: cargo install --locked tickbox cargo-semver-checks
+        run: cargo install --locked tickbox
 
       - name: Install native dependencies
         run: |
