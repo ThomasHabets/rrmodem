@@ -77,6 +77,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           CLEANUP=true tickbox --dir tickbox/bump_version --disable-tui --max-concurrency=1
+          version="$(git show HEAD:Cargo.toml | awk -F '"' '/^version = "/ { print $2; exit }')"
+          tag="$(git describe --exact-match --tags --match "v$version" HEAD)"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
   github-release:
     needs: release
