@@ -33,7 +33,7 @@ fn main() -> anyhow::Result<()> {
 fn list_audio() -> anyhow::Result<()> {
     use cpal::traits::{DeviceTrait, HostTrait};
 
-    let mut found = false;
+    let mut lines = Vec::new();
     for host_id in cpal::available_hosts() {
         let host = match cpal::host_from_id(host_id) {
             Ok(host) => host,
@@ -62,14 +62,17 @@ fn list_audio() -> anyhow::Result<()> {
                 ("output", device.supports_output()),
             ] {
                 if supported {
-                    println!("{direction}: {id}");
-                    found = true;
+                    lines.push(format!("{direction}: {id}"));
                 }
             }
         }
     }
-    if !found {
+    if lines.is_empty() {
         println!("No audio devices found.");
+    }
+    lines.sort_unstable();
+    for line in lines {
+        println!("{line}");
     }
     Ok(())
 }
