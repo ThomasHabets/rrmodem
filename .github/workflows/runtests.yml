@@ -1,0 +1,37 @@
+name: Run tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  standard:
+    runs-on: ubuntu-latest
+    name: Standard tests
+    steps:
+    - uses: actions/checkout@v6
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Install Rust nightly
+      run: rustup toolchain install nightly --profile minimal
+    - name: Rustup install nightly clippy
+      run: rustup component add --toolchain nightly clippy
+    - name: cargo install
+      run: cargo install --locked cargo-deny tickbox
+    - name: apt-get update
+      run:  sudo apt-get update
+    - name: Install dependencies
+      run:  sudo apt-get install -y libsoapysdr-dev libjack-dev libasound-dev libpipewire-0.3-dev
+    - name: Run tickbox
+      run: NODIFF=true tickbox --dir tickbox/precommit --disable-tui --max-concurrency=1
