@@ -1,6 +1,8 @@
 # Agent Notes
 
 * NEVER skip presubmits.
+* The config proto does not need to reserve old names and values. Values can
+  even be reordered, as data is only ever text.
 
 ## Dependencies
 

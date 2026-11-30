@@ -370,10 +370,14 @@ fn connect_sdr(
                 .build(tx)?,
         );
     }
+    let mut source = SoapySdrSource::builder(&dev, freq, sample_rate);
+    if let Some(gain) = opt.input_gain {
+        source = source.igain(gain)?;
+    }
     let prev = blockchain![
         g,
         prev,
-        SoapySdrSource::builder(&dev, freq, sample_rate).build()?,
+        source.build()?,
         FftFilter::new(
             prev,
             rustradio::fir::low_pass_complex(

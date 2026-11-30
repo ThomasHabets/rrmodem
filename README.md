@@ -41,7 +41,8 @@ the driver reports burst completion and the tail delay elapses. This requires
 a SoapySDR driver that reports TX end-of-burst status.
 SDR mode requires `driver` and
 `frequency_hz`; it defaults to 300000 Hz sample rate and zero normalized output
-gain. Bell 202 defaults to `symbol_max_deviation: 0.5` and
+gain. Set `input_gain` in the `sdr` block to choose a receive gain between 0
+(minimum) and 1 (maximum). Bell 202 defaults to `symbol_max_deviation: 0.5` and
 `symbol_taps: [0.5, 0.5]`.
 
 Set `busy_threshold_db` in the selected `audio` or `sdr` block to report

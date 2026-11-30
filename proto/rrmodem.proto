@@ -37,6 +37,7 @@ message Sdr {
   optional double output_gain = 4;
   optional double busy_threshold_db = 5;
   optional Rigctld rigctld = 6;
+  optional double input_gain = 7;
 }
 
 message Kiss {

@@ -140,6 +140,11 @@ fn parse(text: &str) -> Result<Config> {
                 (0.0..=1.0).contains(&sdr.output_gain.unwrap_or(0.0)),
                 "device.sdr.output_gain must be in 0..=1"
             );
+            ensure!(
+                sdr.input_gain
+                    .is_none_or(|gain| (0.0..=1.0).contains(&gain)),
+                "device.sdr.input_gain must be in 0..=1"
+            );
         }
     }
     for (rig, field) in [
