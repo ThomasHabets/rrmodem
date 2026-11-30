@@ -1,14 +1,28 @@
+// rrmodem config file specification.
+//
+// See examples under the `example-configs/` directory.
 syntax = "proto3";
 package rrmodem;
 
 message Config {
+  // Hardware device. Audio or an SDR.
   Device device = 1;
+
+  // Optionally point to a rigctl for triggering PTT on a radio connected via
+  // audio, or power amplifiers in the case of SDRs.
   optional Rigctld rigctld = 2;
+
+  // One or more KISS interfaces for modem clients to connect to.
   repeated Kiss kiss = 3;
+
+  // Logical KISS ports. E.g. port 0 can be bell202, port 3 can be g3ruh, etc…
   repeated KissPort kiss_ports = 4;
+
+  // error/warn/info/debug/trace log level.
   optional string verbosity = 5;
 }
 
+// Hardware device.
 message Device {
   oneof backend {
     Audio audio = 1;
@@ -16,29 +30,83 @@ message Device {
   }
 }
 
+// Audio device.
+//
+// Run `rrmodem --list-audio` for examples.
 message Audio {
   optional string input = 1;
   optional string output = 2;
+
+  // Usually 44100 or 48000.
   optional uint32 sample_rate_hz = 3;
+
+  // If two modems are connected directly, without a radio, then a received
+  // signal should not count as the channel being "busy", so running full duplex
+  // means TX can stomp on ongoing RX.
+  //
+  // TODO: is this the same as leaving busy unset?
   bool full_duplex = 4;
+
+  // db signal strength where the channel is to be considered busy, and to not
+  // transmit. This busy-signal is fed back over KISS as MeshCore busy yes/no
+  // frames, as we go in and out of business.
+  //
+  // For busy purposes, transmitting also counts as being busy.
+  //
+  // If unset, never considers the channel busy.
   optional double busy_threshold_db = 5;
 }
 
+// Optionally point to a rigctl for triggering PTT on a radio connected via
+// audio, or power amplifiers in the case of SDRs.
 message Rigctld {
+  // TCP host:port to rigctld.
+  //
+  // ## Example rigctld commands
+  //
+  // AIOC: `rigctld -m 1 -P DTR  -p /dev/serial/by-id/usb-AIOC_All-In-One-Cable_XXXXXX-if04 -t 4532`
+  // Elecraft KX2: `rigctld -m 2044 -r /dev/ttyUSB0 -s 38400`
+  // ICom 9700: `rigctld -m 3081 -r /dev/ttyUSB0 -s 19200`
   string address = 1;
+
+  // How long to keep the PTT open before actually transmitting. This is not
+  // optimal. Ideally for an SDR you want to trigger this from the SDR hardware
+  // from a tagged burst, but if you don't have that, you can use the timers.
   optional uint64 ptt_delay_ms = 2;
+
+  // How long to keep the PTT open after a packet is sent, to not cut off the
+  // end of the packet in case of delays.
   optional uint64 ptt_tail_ms = 3;
 }
 
+// Hardware SDR using I/Q samples.
 message Sdr {
+  // SoapySDR driver string. E.g. `driver=uhd`.
   string driver = 1;
+
+  // Frequency to tune to, in Hz.
   double frequency_hz = 2;
+
+  // Sample rate. Be aware what your hardware supports.
   optional uint32 sample_rate_hz = 3;
+
+  // Output gain, between 0.0 and 1.0.
   optional double output_gain = 4;
+
+  // db signal strength where the channel is to be considered busy, and to not
+  // transmit. This busy-signal is fed back over KISS as MeshCore busy yes/no
+  // frames, as we go in and out of business.
+  //
+  // For busy purposes, transmitting also counts as being busy.
+  //
+  // If unset, never considers the channel busy.
   optional double busy_threshold_db = 5;
+
+  // Input gain, between 0.0 and 1.0.
   optional double input_gain = 7;
 }
 
+// KISS interface to modem clients.
 message Kiss {
   oneof endpoint {
     string tcp_listen = 1;
@@ -46,6 +114,7 @@ message Kiss {
   }
 }
 
+// Logical KISS ports where we run modems.
 message KissPort {
   optional uint32 port = 1;
   oneof modem {
@@ -54,11 +123,16 @@ message KissPort {
   }
 }
 
+// Classing Bell 202 1200bps modem.
 message Bell202 {
   optional float symbol_max_deviation = 1;
   repeated float symbol_taps = 2;
 }
 
+// Faster G3RUH modem. Not compatible to run over audio with most radios, but of
+// course not a problem if using an SDR.
+//
+// If using audio, the audio sample rate should be at least 32000.
 message G3ruh {
   optional float symbol_max_deviation = 1;
   repeated float symbol_taps = 2;

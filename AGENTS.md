@@ -12,6 +12,7 @@ vendor dependencies.
 ## Commits
 
 * Never commit paths from the local machine outside the git repo
+* Only one logical change per commit
 
 ## Commit Messages
 
