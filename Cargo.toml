@@ -3,6 +3,10 @@ name = "rrmodem"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+authors = ["Thomas Habets <thomas@habets.se>"]
+repository = "https://github.com/ThomasHabets/rrmodem"
+description = "An amateur radio modem"
+keywords = ["amateur", "radio" ]
 
 [dependencies]
 anyhow = "1.0"
