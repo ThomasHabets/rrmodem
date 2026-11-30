@@ -147,22 +147,11 @@ fn parse(text: &str) -> Result<Config> {
             );
         }
     }
-    for (rig, field) in [
-        (raw.rigctld.as_ref(), "rigctld"),
-        (
-            match &device {
-                Device::Sdr(sdr) => sdr.rigctld.as_ref(),
-                Device::Audio(_) => None,
-            },
-            "device.sdr.rigctld",
-        ),
-    ] {
-        if let Some(rig) = rig {
-            ensure!(
-                !rig.address.trim().is_empty(),
-                "{field}.address is required"
-            );
-        }
+    if let Some(rig) = &raw.rigctld {
+        ensure!(
+            !rig.address.trim().is_empty(),
+            "rigctld.address is required"
+        );
     }
     ensure!(
         !raw.kiss.is_empty(),
@@ -271,12 +260,6 @@ impl Config {
                 || cfg!(feature = "nix"),
             "kiss.tty requires the nix build feature"
         );
-        if let Device::Sdr(sdr) = &self.device {
-            ensure!(
-                sdr.rigctld.is_none() || self.rigctld.is_none(),
-                "configure rigctld in one location"
-            );
-        }
         Ok(())
     }
 }
@@ -355,20 +338,14 @@ mod tests {
 
     #[cfg(feature = "soapysdr")]
     #[test]
-    fn sdr_accepts_rigctld_in_either_location() -> Result<()> {
+    fn sdr_uses_top_level_rigctld() -> Result<()> {
         let kiss = r#"kiss { tcp_listen: "127.0.0.1:7878" } kiss_ports { port: 0 bell202 {} }"#;
         let sdr = r#"driver: "uhd" frequency_hz: 144800000"#;
         let rig = r#"rigctld { address: "127.0.0.1:4532" }"#;
-        parse(&format!("device {{ sdr {{ {sdr} }} }} {rig} {kiss}"))?.check_features()?;
-        let nested = format!("device {{ sdr {{ {sdr} {rig} }} }} {kiss}");
-        parse(&nested)?.check_features()?;
-        assert!(
-            parse(&format!("{nested} {rig}"))?
-                .check_features()
-                .is_err_and(|error| error
-                    .to_string()
-                    .contains("configure rigctld in one location"))
-        );
+        let config = parse(&format!("device {{ sdr {{ {sdr} }} }} {rig} {kiss}"))?;
+        config.check_features()?;
+        assert_eq!(config.rigctld.unwrap().address, "127.0.0.1:4532");
+        assert!(parse(&format!("device {{ sdr {{ {sdr} {rig} }} }} {kiss}")).is_err());
         Ok(())
     }
 

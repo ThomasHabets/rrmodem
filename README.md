@@ -36,8 +36,7 @@ Audio defaults to the system input and output at 48000 Hz. Set `input` and
 Run `rrmodem --list-audio` to see the device IDs for each setting.
 Configure an existing rigctld server with
 `rigctld { address: "127.0.0.1:4532" ptt_delay_ms: 200 ptt_tail_ms: 100 }`.
-Put the block at the top level for either backend, or inside `device.sdr` for
-SDR. The lead and tail each default to 100 ms. With SDR, PTT releases after
+Put the block at the top level for either backend. The lead and tail each default to 100 ms. With SDR, PTT releases after
 the driver reports burst completion and the tail delay elapses. This requires
 a SoapySDR driver that reports TX end-of-burst status.
 SDR mode requires `driver` and

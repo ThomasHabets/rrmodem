@@ -502,13 +502,7 @@ fn run_session(config: &Config, io: KissIo, g: &mut MTGraph) -> Result<()> {
                 let rate = sdr.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE) as usize;
                 let tx = tx::serialize(g, packets, &config.ports, rate, iq_backend)?;
                 let transmit = Some(busy::Transmit::default());
-                let (rx, busy) = connect_sdr(
-                    g,
-                    sdr,
-                    tx,
-                    sdr.rigctld.as_ref().or(config.rigctld.as_ref()),
-                    transmit,
-                )?;
+                let (rx, busy) = connect_sdr(g, sdr, tx, config.rigctld.as_ref(), transmit)?;
                 receive(g, rx, rate, busy, &config.ports, iq_backend)?
             }
             #[cfg(not(feature = "soapysdr"))]
