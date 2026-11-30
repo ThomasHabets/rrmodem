@@ -1,0 +1,59 @@
+syntax = "proto3";
+package rrmodem;
+
+message Config {
+  Device device = 1;
+  optional Rigctld rigctld = 2;
+  repeated Kiss kiss = 3;
+  repeated KissPort kiss_ports = 4;
+  optional string verbosity = 5;
+}
+
+message Device {
+  oneof backend {
+    Audio audio = 1;
+    Sdr sdr = 2;
+  }
+}
+
+message Audio {
+  optional string input = 1;
+  optional string output = 2;
+  optional uint32 sample_rate_hz = 3;
+  bool full_duplex = 4;
+  optional double busy_threshold_db = 5;
+}
+
+message Rigctld {
+  string address = 1;
+  optional uint64 ptt_delay_ms = 2;
+  optional uint64 ptt_tail_ms = 3;
+}
+
+message Sdr {
+  string driver = 1;
+  double frequency_hz = 2;
+  optional uint32 sample_rate_hz = 3;
+  optional double output_gain = 4;
+  optional double busy_threshold_db = 5;
+  optional Rigctld rigctld = 6;
+}
+
+message Kiss {
+  oneof endpoint {
+    string tcp_listen = 1;
+    string tty = 2;
+  }
+}
+
+message KissPort {
+  optional uint32 port = 1;
+  oneof modem {
+    Bell202 bell202 = 2;
+  }
+}
+
+message Bell202 {
+  optional float symbol_max_deviation = 1;
+  repeated float symbol_taps = 2;
+}

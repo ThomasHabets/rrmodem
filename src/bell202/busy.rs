@@ -81,11 +81,10 @@ impl Detector {
     }
 }
 
-/// Validate the CLI threshold before opening hardware or accepting clients.
-pub(super) fn parse_threshold(value: &str) -> std::result::Result<f64, String> {
-    let threshold = value.parse::<f64>().map_err(|e| e.to_string())?;
-    Detector::new(50_000.0, threshold).map_err(|e| e.to_string())?;
-    Ok(threshold)
+/// Validate the configured threshold before opening hardware.
+pub(crate) fn validate_busy_threshold(threshold: f64) -> Result<()> {
+    Detector::new(50_000.0, threshold)?;
+    Ok(())
 }
 
 /// Leave the receive path untouched when disabled. Otherwise fork the samples
@@ -296,10 +295,16 @@ mod tests {
 
     #[test]
     fn validates_configuration() {
-        for value in ["NaN", "inf", "-inf", "10000", "-10000", "garbage"] {
-            assert!(parse_threshold(value).is_err(), "{value}");
+        for value in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            10000.0,
+            -10000.0,
+        ] {
+            assert!(validate_busy_threshold(value).is_err(), "{value}");
         }
-        assert_eq!(parse_threshold("-30").unwrap(), -30.0);
+        assert!(validate_busy_threshold(-30.0).is_ok());
         assert!(Detector::new(0.0, -30.0).is_err());
         assert!(Detector::new(f64::NAN, -30.0).is_err());
     }

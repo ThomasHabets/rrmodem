@@ -1,0 +1,300 @@
+use anyhow::{Context, Result, anyhow, ensure};
+use prost_reflect::{DescriptorPool, DynamicMessage};
+use std::path::Path;
+
+mod proto {
+    include!(concat!(env!("OUT_DIR"), "/rrmodem.rs"));
+}
+
+pub(crate) use proto::device::Backend as Device;
+pub(crate) use proto::kiss::Endpoint;
+pub(crate) use proto::{Audio, Rigctld, Sdr};
+
+pub(crate) struct Config {
+    pub device: Device,
+    pub endpoints: Vec<Endpoint>,
+    pub rigctld: Option<Rigctld>,
+    pub ports: Vec<(u8, Bell202)>,
+    pub verbose: usize,
+}
+
+pub(crate) struct Bell202 {
+    pub symbol_max_deviation: f32,
+    pub symbol_taps: Vec<f32>,
+}
+
+impl Default for Bell202 {
+    fn default() -> Self {
+        Self {
+            symbol_max_deviation: 0.5,
+            symbol_taps: vec![0.5, 0.5],
+        }
+    }
+}
+
+pub(crate) fn load(path: &Path) -> Result<Config> {
+    let config =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse(&config).with_context(|| format!("config {}", path.display()))
+}
+
+fn parse(text: &str) -> Result<Config> {
+    let pool = DescriptorPool::decode(
+        include_bytes!(concat!(env!("OUT_DIR"), "/descriptor.bin")).as_slice(),
+    )?;
+    let descriptor = pool
+        .get_message_by_name("rrmodem.Config")
+        .context("missing config descriptor")?;
+    let raw: proto::Config = DynamicMessage::parse_text_format(descriptor, text)?.transcode_to()?;
+    let device = raw
+        .device
+        .and_then(|device| device.backend)
+        .context("device must specify audio or sdr")?;
+    match &device {
+        Device::Audio(audio) => {
+            if let Some(threshold) = audio.busy_threshold_db {
+                crate::bell202::validate_busy_threshold(threshold)
+                    .context("device.audio.busy_threshold_db")?;
+            }
+            ensure!(
+                audio.sample_rate_hz.unwrap_or(48000) >= 8000,
+                "device.audio.sample_rate_hz must be at least 8000"
+            );
+        }
+        Device::Sdr(sdr) => {
+            if let Some(threshold) = sdr.busy_threshold_db {
+                crate::bell202::validate_busy_threshold(threshold)
+                    .context("device.sdr.busy_threshold_db")?;
+            }
+            ensure!(
+                !sdr.driver.trim().is_empty(),
+                "device.sdr.driver is required"
+            );
+            ensure!(
+                sdr.frequency_hz.is_finite() && sdr.frequency_hz > 0.0,
+                "device.sdr.frequency_hz must be positive and finite"
+            );
+            ensure!(
+                sdr.sample_rate_hz.unwrap_or(300000) > 40000,
+                "device.sdr.sample_rate_hz must exceed 40000"
+            );
+            ensure!(
+                (0.0..=1.0).contains(&sdr.output_gain.unwrap_or(0.0)),
+                "device.sdr.output_gain must be in 0..=1"
+            );
+        }
+    }
+    for (rig, field) in [
+        (raw.rigctld.as_ref(), "rigctld"),
+        (
+            match &device {
+                Device::Sdr(sdr) => sdr.rigctld.as_ref(),
+                Device::Audio(_) => None,
+            },
+            "device.sdr.rigctld",
+        ),
+    ] {
+        if let Some(rig) = rig {
+            ensure!(
+                !rig.address.trim().is_empty(),
+                "{field}.address is required"
+            );
+        }
+    }
+    ensure!(
+        !raw.kiss.is_empty(),
+        "at least one kiss endpoint is required"
+    );
+    let mut endpoints = Vec::with_capacity(raw.kiss.len());
+    for (index, kiss) in raw.kiss.into_iter().enumerate() {
+        let endpoint = kiss
+            .endpoint
+            .with_context(|| format!("kiss[{index}] must specify tcp_listen or tty"))?;
+        let address = match &endpoint {
+            Endpoint::TcpListen(address) | Endpoint::Tty(address) => address,
+        };
+        ensure!(
+            !address.trim().is_empty(),
+            "kiss[{index}] endpoint cannot be empty"
+        );
+        ensure!(
+            !endpoints.contains(&endpoint),
+            "duplicate kiss endpoint at kiss[{index}]"
+        );
+        endpoints.push(endpoint);
+    }
+    ensure!(
+        !raw.kiss_ports.is_empty(),
+        "at least one kiss_ports entry is required"
+    );
+    let mut ports = Vec::new();
+    for (index, entry) in raw.kiss_ports.into_iter().enumerate() {
+        let port = entry
+            .port
+            .with_context(|| format!("kiss_ports[{index}].port is required"))?;
+        ensure!(port <= 15, "KISS port {port} is outside 0..=15");
+        let port = port as u8;
+        ensure!(
+            !ports.iter().any(|(number, _)| *number == port),
+            "duplicate KISS port {port}"
+        );
+        let proto::kiss_port::Modem::Bell202(settings) = entry
+            .modem
+            .with_context(|| format!("KISS port {port} requires modem settings"))?;
+        let mut bell202 = Bell202::default();
+        if let Some(deviation) = settings.symbol_max_deviation {
+            ensure!(
+                (0.0..=50000.0 / 1200.0 - 1.0).contains(&deviation),
+                "KISS port {port}: invalid symbol_max_deviation"
+            );
+            bell202.symbol_max_deviation = deviation;
+        }
+        if !settings.symbol_taps.is_empty() {
+            ensure!(
+                settings.symbol_taps.iter().all(|tap| tap.is_finite()),
+                "KISS port {port}: symbol_taps must be finite"
+            );
+            bell202.symbol_taps = settings.symbol_taps;
+        }
+        ports.push((port, bell202));
+    }
+    let verbose = rustradio::parse_verbosity(raw.verbosity.as_deref().unwrap_or("info"))
+        .map_err(|error| anyhow!("verbosity: {error}"))?;
+    Ok(Config {
+        device,
+        endpoints,
+        rigctld: raw.rigctld,
+        ports,
+        verbose,
+    })
+}
+
+impl Config {
+    pub(crate) fn check_features(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.device, Device::Audio(_)) || cfg!(feature = "audio"),
+            "device.audio requires the audio build feature"
+        );
+        ensure!(
+            !matches!(self.device, Device::Sdr(_)) || cfg!(feature = "soapysdr"),
+            "device.sdr requires the soapysdr build feature"
+        );
+        ensure!(
+            !self
+                .endpoints
+                .iter()
+                .any(|endpoint| matches!(endpoint, Endpoint::Tty(_)))
+                || cfg!(feature = "nix"),
+            "kiss.tty requires the nix build feature"
+        );
+        if let Device::Sdr(sdr) = &self.device {
+            ensure!(
+                sdr.rigctld.is_none() || self.rigctld.is_none(),
+                "configure rigctld in one location"
+            );
+            ensure!(
+                sdr.rigctld.is_none() && self.rigctld.is_none(),
+                "SDR rigctld requires transmit control support in rustradio's SoapySDR sink"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn examples_and_feature_checks() -> Result<()> {
+        let audio = parse(include_str!("../example-configs/audio.conf"))?;
+        assert!(matches!(audio.device, Device::Audio(_)));
+        assert!(matches!(audio.endpoints[0], Endpoint::TcpListen(_)));
+        assert_eq!(audio.ports[0].0, 0);
+        assert_eq!(audio.ports[0].1.symbol_taps, [0.5, 0.5]);
+        assert_eq!(audio.check_features().is_ok(), cfg!(feature = "audio"));
+        let sdr = parse(include_str!("../example-configs/sdr.conf"))?;
+        assert!(matches!(sdr.device, Device::Sdr(_)));
+        assert!(matches!(sdr.endpoints[0], Endpoint::Tty(_)));
+        assert_eq!(
+            sdr.check_features().is_ok(),
+            cfg!(all(feature = "soapysdr", feature = "nix"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn busy_threshold_is_device_specific() -> Result<()> {
+        let kiss = r#"kiss { tcp_listen: "127.0.0.1:7878" } kiss_ports { port: 0 bell202 {} }"#;
+        for (device, expected, field) in [
+            (
+                "audio { busy_threshold_db: -30 }",
+                -30.0,
+                "device.audio.busy_threshold_db",
+            ),
+            (
+                r#"sdr { driver: "uhd" frequency_hz: 144800000 busy_threshold_db: -45 }"#,
+                -45.0,
+                "device.sdr.busy_threshold_db",
+            ),
+        ] {
+            let config = parse(&format!("device {{ {device} }} {kiss}"))?;
+            let threshold = match config.device {
+                Device::Audio(audio) => audio.busy_threshold_db,
+                Device::Sdr(sdr) => sdr.busy_threshold_db,
+            };
+            assert_eq!(threshold, Some(expected));
+
+            let invalid = device.replace(&expected.to_string(), "nan");
+            assert!(
+                parse(&format!("device {{ {invalid} }} {kiss}"))
+                    .is_err_and(|error| error.to_string().contains(field))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_endpoints_and_top_level_rigctld() -> Result<()> {
+        let config = parse(
+            r#"
+            device { audio {} }
+            rigctld { address: "127.0.0.1:4532" }
+            kiss { tcp_listen: "127.0.0.1:7878" }
+            kiss { tty: "./test-kiss" }
+            kiss_ports { port: 0 bell202 {} }
+        "#,
+        )?;
+        assert_eq!(config.endpoints.len(), 2);
+        assert_eq!(config.rigctld.unwrap().address, "127.0.0.1:4532");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_config() {
+        let prefix = "device { audio {} } kiss { tcp_listen: \"127.0.0.1:7878\" }";
+        for (suffix, expected) in [
+            ("", "at least one"),
+            ("kiss_ports { bell202 {} }", ".port"),
+            ("kiss_ports { port: 0 }", "requires modem"),
+            ("kiss_ports { port: 16 bell202 {} }", "outside"),
+            (
+                "kiss_ports { port: 0 bell202 {} } kiss_ports { port: 0 bell202 {} }",
+                "duplicate",
+            ),
+            (
+                "kiss_ports { port: 12 bell202 {} } busy_threshold_db: nan",
+                "busy_threshold_db",
+            ),
+        ] {
+            let result = parse(&format!("{prefix} {suffix}"));
+            assert!(
+                result.is_err_and(|error| error.to_string().contains(expected)),
+                "{suffix}"
+            );
+        }
+        assert!(parse("device { audio { sample_rate_hz: 0 } }").is_err());
+        assert!(parse("device { sdr { driver: \"uhd\" } }").is_err());
+        assert!(parse("device { audio {} sdr {} }").is_err());
+    }
+}

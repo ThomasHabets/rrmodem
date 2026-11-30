@@ -1,0 +1,62 @@
+# rrmodem
+
+Bell 202 software modem with a KISS interface.
+
+Build with Rust and `protoc` (the `protobuf-compiler` package on Debian and
+Ubuntu). The default features also need the ALSA, JACK, PipeWire, and SoapySDR
+development libraries, pkg-config, and libclang. Install tickbox and cargo-deny
+for the pre-commit checks.
+
+Choose and edit an [audio/TCP](example-configs/audio.conf) or
+[SoapySDR/TTY](example-configs/sdr.conf) configuration, then run:
+
+```sh
+cargo run -- --config example-configs/audio.conf
+```
+
+The file is Protocol Buffers text format. Configure one device and one or more
+KISS endpoints, then add one `kiss_ports` entry per logical KISS port. Every entry
+requires an explicit, unique `port` from 0 to 15 and a modem block. The TCP
+address in `kiss.tcp_listen` sets the listening socket independently of these
+logical numbers. KISS data addressed to an unconfigured port is dropped.
+Repeat the `kiss` block to expose the same modem through multiple TCP or TTY
+endpoints. Configured Bell 202 ports share transmission. Each has its own receive
+settings and emits a frame on its own port when it decodes a packet.
+
+Audio defaults to the system input and output at 48000 Hz. Set `input` and
+`output` in the `audio` block to device name substrings or `host:device` IDs.
+For audio, configure an existing rigctld server at the top level with
+`rigctld { address: "127.0.0.1:4532" ptt_delay_ms: 200 ptt_tail_ms: 100 }`.
+The lead and tail each default to 100 ms. SDR PTT via rigctld requires
+transmit control support in rustradio's SoapySDR sink. SDR mode requires `driver` and
+`frequency_hz`; it defaults to 300000 Hz sample rate and zero normalized output
+gain. Bell 202 defaults to `symbol_max_deviation: 0.5` and
+`symbol_taps: [0.5, 0.5]`.
+
+Set `busy_threshold_db` in the selected `audio` or `sdr` block to report
+receive-power carrier detection in dB relative to unit sample power. Audio
+measures input sample power. SDR measures filtered I/Q power before FM
+demodulation. Audio transmission also reports
+busy by default. Set `full_duplex: true` in the audio block to disable the
+transmit contribution. Device-wide MeshCore ChannelBusy frames use KISS port
+zero, independently of the configured data ports. The top-level `verbosity`
+setting defaults to `"info"`.
+
+For kernel AX.25, use the configured TTY link with
+`kissattach ./rrmodem-kiss radioname` and `kissparms -c 1 -p radioname`.
+
+## Dire Wolf
+
+Run the hardware-free interoperability test with Dire Wolf's `gen_packets`
+and `atest` on PATH:
+
+```sh
+cargo test --all-features direwolf_interoperability -- --ignored
+```
+
+For a live test over virtual audio cables, connect rrmodem's output to
+Dire Wolf's input and Dire Wolf's output to rrmodem's input. Set `input` and
+`output` in the audio config to the respective devices and use a 48000 Hz
+sample rate on both sides. Configure Dire Wolf for `MODEM 1200` and a separate
+KISS TCP address. Send an AX.25 packet through either modem's KISS port zero
+and read the decoded packet from the other modem.

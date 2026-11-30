@@ -10,6 +10,8 @@ clap = { version = "4", features = ["derive"] }
 ctrlc = "3.4"
 libc = { version = "0.2", optional = true }
 log = "0.4"
+prost = "0.14"
+prost-reflect = { version = "0.16", features = ["text-format"] }
 nix = { version = "0.31", features = ["term"], optional = true }
 rustradio = "0.21.0"
 soapysdr = { version = "0.5.1", optional = true }
@@ -24,3 +26,6 @@ audio = ["rustradio/audio"]
 nix = ["dep:libc", "dep:nix"]
 pipewire = ["audio", "rustradio/pipewire"]
 soapysdr = ["dep:soapysdr", "rustradio/soapysdr"]
+
+[build-dependencies]
+prost-build = "0.14"

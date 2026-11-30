@@ -1,4 +1,4 @@
-//! Packet-aware TCP fan-in/fan-out around a single modem graph generation.
+//! Packet-aware KISS fan-in/fan-out around a single modem graph generation.
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -232,9 +232,12 @@ impl Write for HubWriter {
 
 /// Network state is owned by the accept loop; the graph sees only packet queues.
 /// Nonblocking writes retain a partial frame until it is completely delivered.
+trait ClientStream: Read + Write {}
+impl<T: Read + Write> ClientStream for T {}
+
 struct Client {
     id: u64,
-    stream: TcpStream,
+    stream: Box<dyn ClientStream>,
     framer: Framer,
     input: VecDeque<u8>,
     output: Option<(Frame, usize)>,
@@ -243,14 +246,18 @@ impl Client {
     fn new(id: u64, stream: TcpStream, hub: &Hub) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
+        Ok(Self::attach(id, stream, hub))
+    }
+
+    fn attach(id: u64, stream: impl ClientStream + 'static, hub: &Hub) -> Self {
         hub.add(id);
-        Ok(Self {
+        Self {
             id,
-            stream,
+            stream: Box::new(stream),
             framer: Framer::default(),
             input: VecDeque::new(),
             output: None,
-        })
+        }
     }
     fn poll(&mut self, hub: &Hub) -> io::Result<bool> {
         let room = |hub: &Hub, id| {
@@ -332,21 +339,18 @@ fn write_frame(writer: &mut impl Write, output: &mut Option<(Frame, usize)>) -> 
     Ok(())
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
-    }
-}
-
 /// Run at most one graph generation. Accepting and socket I/O remain responsive
 /// while the graph runs or drains; new arrivals during drainage wait in pending.
 pub(super) fn serve(
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
+    ttys: Vec<std::fs::File>,
     stop: &CancellationToken,
     session: impl Fn(KissIo) -> Result<()> + Sync,
     cancel_graph: impl Fn(),
 ) -> Result<()> {
-    listener.set_nonblocking(true)?;
+    for listener in &listeners {
+        listener.set_nonblocking(true)?;
+    }
     std::thread::scope(|scope| -> Result<()> {
         let mut hub: Option<Arc<Hub>> = None;
         let mut graph: Option<std::thread::ScopedJoinHandle<'_, Result<()>>> = None;
@@ -354,12 +358,29 @@ pub(super) fn serve(
         let mut pending = VecDeque::<TcpStream>::new();
         let mut next_id = 0;
         let session = &session;
+        let persistent = ttys.len() as u64;
         let result = (|| -> Result<()> {
+            if persistent != 0 && !stop.is_canceled() {
+                let shared = Arc::new(Hub::default());
+                for tty in ttys {
+                    clients.push(Client::attach(next_id, tty, &shared));
+                    next_id += 1;
+                }
+                let io = shared.io();
+                graph = Some(scope.spawn(move || session(io)));
+                hub = Some(shared);
+            }
             loop {
                 if graph.as_ref().is_some_and(|g| g.is_finished()) {
                     let result = graph.take().unwrap().join();
                     hub.take().unwrap().close();
                     clients.clear();
+                    if persistent != 0 {
+                        return match result {
+                            Ok(result) => result,
+                            Err(error) => anyhow::bail!("KISS modem graph panicked: {error:?}"),
+                        };
+                    }
                     match result {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => log::warn!("KISS modem graph failed: {e:#}"),
@@ -369,24 +390,26 @@ pub(super) fn serve(
                 if stop.is_canceled() {
                     break;
                 }
-                for _ in 0..16 {
-                    match listener.accept() {
-                        Ok((stream, address)) => {
-                            log::info!("KISS client connected: {address}");
-                            pending.push_back(stream);
+                for listener in &listeners {
+                    for _ in 0..16 {
+                        match listener.accept() {
+                            Ok((stream, address)) => {
+                                log::info!("KISS client connected: {address}");
+                                pending.push_back(stream);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::Interrupted
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::Interrupted
-                                    | io::ErrorKind::ConnectionAborted
-                                    | io::ErrorKind::ConnectionReset
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(e) => return Err(e.into()),
                     }
                 }
                 if hub
@@ -424,16 +447,19 @@ pub(super) fn serve(
                     }
                 }
                 if let Some(shared) = &hub {
+                    let mut tty_failed = false;
                     clients.retain_mut(|client| match client.poll(shared) {
                         Ok(true) => true,
                         result => {
                             if let Err(e) = result {
                                 log::debug!("KISS client {} disconnected: {e}", client.id);
                             }
+                            tty_failed |= client.id < persistent;
                             shared.disconnect(client.id);
                             false
                         }
                     });
+                    anyhow::ensure!(!tty_failed, "KISS TTY disconnected");
                 }
                 std::thread::sleep(POLL);
             }
@@ -757,6 +783,8 @@ mod tests {
     fn concurrent_clients_share_graph_and_restart_only_after_drain() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
+        let second_listener = TcpListener::bind("127.0.0.1:0")?;
+        let second_address = second_listener.local_addr()?;
         let stop = CancellationToken::new();
         let server_stop = stop.clone();
         let starts = Arc::new(AtomicUsize::new(0));
@@ -768,7 +796,8 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let result = serve(
-                listener,
+                vec![listener, second_listener],
+                vec![],
                 &server_stop,
                 |(mut writer, mut reader)| {
                     let generation = graph_starts.fetch_add(1, Ordering::SeqCst);
@@ -806,7 +835,7 @@ mod tests {
             done_tx.send(result).unwrap();
         });
         let mut first = connect(address);
-        let mut second = connect(address);
+        let mut second = connect(second_address);
         first.write_all(&frame(1)[..2])?;
         second.write_all(&frame(2))?;
         first.write_all(&frame(1)[2..])?;
@@ -847,7 +876,8 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let result = serve(
-                listener,
+                vec![listener],
+                vec![],
                 &server_stop,
                 |_| {
                     started_tx.send(())?;
@@ -873,6 +903,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let stop = CancellationToken::new();
         stop.cancel();
-        serve(listener, &stop, |_| panic!("unexpected graph"), || {})
+        serve(
+            vec![listener],
+            vec![],
+            &stop,
+            |_| panic!("unexpected graph"),
+            || {},
+        )
     }
 }
