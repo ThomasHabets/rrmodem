@@ -57,6 +57,12 @@ fn list_audio() -> anyhow::Result<()> {
                     continue;
                 }
             };
+            // PipeWire exposes the mixer application's monitoring streams as inputs.
+            if id.host().name().eq_ignore_ascii_case("pipewire")
+                && id.id() == "PulseAudio Volume Control"
+            {
+                continue;
+            }
             for (direction, supported) in [
                 ("input", device.supports_input()),
                 ("output", device.supports_output()),
