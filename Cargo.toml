@@ -17,7 +17,7 @@ log = "0.4"
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["text-format"] }
 nix = { version = "0.31", features = ["term"], optional = true }
-rustradio = "0.21.0"
+rustradio = "0.21.1"
 soapysdr = { version = "0.5.1", optional = true }
 stderrlog = "0.6"
 
