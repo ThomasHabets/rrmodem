@@ -24,6 +24,8 @@ type KissIo = (Box<dyn Write + Send>, Box<dyn Read + Send>);
 
 mod kiss_hub;
 
+const BAUD: usize = 1200;
+
 // Get a reader and writer for a TTY-backed KISS session.
 #[cfg(feature = "nix")]
 fn get_kiss_tty(path: &str) -> Result<(std::fs::File, std::os::fd::OwnedFd)> {
@@ -73,8 +75,6 @@ fn get_kiss_tty(path: &str) -> Result<(std::fs::File, std::os::fd::OwnedFd)> {
         Ok((File::from(master), slave))
     }
 }
-
-const BAUD: usize = 1200;
 
 // The modem operates on real AFSK audio; SDR transport adds/removes FM outside
 // these shared paths.
