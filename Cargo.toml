@@ -26,6 +26,9 @@ rax25 = { version = "0.3.2", default-features = false }
 rustyline = { version = "19.0.0", default-features = false }
 tempfile = "3.19"
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", features = ["term"] }
+
 [features]
 default = ["audio", "pipewire", "soapysdr", "nix"]
 audio = ["rustradio/audio"]

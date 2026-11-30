@@ -1,12 +1,12 @@
 //! Interactively send APRS messages through an rrmodem TCP KISS listener.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use rax25::{Callsign, CommandResponse, Packet};
-use rustyline::{DefaultEditor, error::ReadlineError};
+use rustyline::{DefaultEditor, ExternalPrinter, error::ReadlineError};
 
 #[derive(Parser)]
 #[command(about = "Interactively send APRS messages over TCP KISS")]
@@ -59,10 +59,91 @@ fn connect(addr: impl std::net::ToSocketAddrs + std::fmt::Display) -> Result<Tcp
     TcpStream::connect(&addr).with_context(|| format!("connecting to KISS listener {}", addr))
 }
 
+/// Read KISS frames across TCP chunk boundaries and resynchronize at FEND.
+fn receive(mut stream: impl Read, mut print: impl FnMut(String)) -> std::io::Result<()> {
+    const MAX_FRAME: usize = 10_000;
+    let mut frame = Vec::new();
+    let mut in_frame = false;
+    let mut buffer = [0; 4096];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        for &byte in &buffer[..count] {
+            if byte == 0xc0 {
+                if in_frame && !frame.is_empty() {
+                    match rax25::unescape(&frame) {
+                        Ok(data) if data[0] & 0xf == 0 => {
+                            let port = data[0] >> 4;
+                            match Packet::parse(&data[1..], None) {
+                                Ok(packet) => print(format!("RX port {port}: {packet:?}")),
+                                Err(error) => print(format!(
+                                    "RX port {port}: {error}, bytes {:02x?}",
+                                    &data[1..]
+                                )),
+                            }
+                        }
+                        Ok(_) => {} // KISS control messages are not packets.
+                        Err(error) => print(format!("Invalid KISS frame: {error}")),
+                    }
+                }
+                frame.clear();
+                in_frame = true;
+            } else if in_frame {
+                if frame.len() == MAX_FRAME {
+                    in_frame = false;
+                    frame.clear();
+                } else {
+                    frame.push(byte);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let opt = Opt::parse();
     let mut stream = connect(&opt.kiss_address)?;
-    let mut editor = DefaultEditor::new().context("initializing the APRS prompt")?;
+    // The reader can end the process while readline owns the terminal.
+    #[cfg(unix)]
+    let terminal_mode = nix::sys::termios::tcgetattr(std::io::stdin()).ok();
+    let config = rustyline::Config::builder().bracketed_paste(false).build();
+    let mut editor = DefaultEditor::with_config(config).context("initializing the APRS prompt")?;
+    let mut printer = editor.create_external_printer().ok();
+    let reader = stream
+        .try_clone()
+        .context("opening the KISS receive path")?;
+    std::thread::spawn(move || {
+        let mut print = |line: String| {
+            if let Some(printer) = &mut printer
+                && printer.print(format!("{line}\n")).is_ok()
+            {
+                return;
+            }
+            eprintln!("{line}");
+        };
+        let (status, message) = match receive(reader, &mut print) {
+            Ok(()) => (0, "KISS connection closed by peer".to_owned()),
+            Err(error) => (1, format!("KISS connection lost: {error}")),
+        };
+        #[cfg(unix)]
+        if let Some(mode) = terminal_mode
+            && let Err(error) = nix::sys::termios::tcsetattr(
+                std::io::stdin(),
+                nix::sys::termios::SetArg::TCSANOW,
+                &mode,
+            )
+        {
+            eprintln!("Could not restore terminal settings: {error}");
+        }
+        // Write synchronously because the prompt may never drain its printer queue.
+        eprintln!("\n{message}");
+        std::process::exit(status);
+    });
     loop {
         match editor.readline("aprs> ") {
             Ok(line) if line.trim().is_empty() => {}
@@ -88,7 +169,6 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use rax25::{Addr, PacketType, PollFinal};
-    use std::io::Read;
     use std::net::TcpListener;
     use std::time::Duration;
 
@@ -99,27 +179,27 @@ mod tests {
     fn sends_two_aprs_frames_on_one_connection() -> Result<()> {
         let mut args = Opt::try_parse_from(ARGS)?;
         assert_eq!(args.port, 0);
-        assert_eq!(args.kiss_address, "127.0.0.1:7878");
+        assert_eq!(args.kiss_address, "[::1]:7878");
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         args.kiss_address = listener.local_addr()?.to_string();
-        let mut sender = args.connect()?;
+        let mut sender = connect(&args.kiss_address)?;
 
         let (mut stream, _) = listener.accept()?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let outgoing = args.frame(LINE)?;
+        let outgoing = frame(args.port, args.from.clone(), LINE)?;
         sender.write_all(&outgoing)?;
         let mut bytes = vec![0; outgoing.len()];
         stream.read_exact(&mut bytes)?;
         assert_eq!(bytes.first(), Some(&0xc0));
         assert_eq!(bytes.last(), Some(&0xc0));
-        let frame = rax25::unescape(&bytes[1..bytes.len() - 1])?;
-        assert_eq!(frame[0], 0);
-        assert_eq!(Addr::parse(&frame[1..8])?.call(), "APRS");
-        assert_eq!(Addr::parse(&frame[8..15])?.call(), "M0ABC-7");
-        assert_eq!(frame[15], 0x03);
-        assert_eq!(&frame[17..], b":M0XYZ-9  :Hello world");
-        let packet = Packet::parse(&frame[1..], None)?;
+        let decoded = rax25::unescape(&bytes[1..bytes.len() - 1])?;
+        assert_eq!(decoded[0], 0);
+        assert_eq!(Addr::parse(&decoded[1..8])?.call(), "APRS");
+        assert_eq!(Addr::parse(&decoded[8..15])?.call(), "M0ABC-7");
+        assert_eq!(decoded[15], 0x03);
+        assert_eq!(&decoded[17..], b":M0XYZ-9  :Hello world");
+        let packet = Packet::parse(&decoded[1..], None)?;
         assert!(packet.command_response());
         assert!(!packet.command_response_src());
         let PacketType::Ui(ui) = packet.packet_type() else {
@@ -128,7 +208,7 @@ mod tests {
         assert_eq!(ui.pid, 0xf0);
         assert_eq!(ui.push, PollFinal::Clear);
 
-        let outgoing = args.frame("M0DEST-1 Second message")?;
+        let outgoing = frame(args.port, args.from.clone(), "M0DEST-1 Second message")?;
         sender.write_all(&outgoing)?;
         bytes.resize(outgoing.len(), 0);
         stream.read_exact(&mut bytes)?;
@@ -139,7 +219,7 @@ mod tests {
     #[test]
     fn escapes_port_twelve_command() -> Result<()> {
         let args = Opt::try_parse_from(ARGS.into_iter().chain(["--port", "12"]))?;
-        let frame = args.frame(LINE)?;
+        let frame = frame(args.port, args.from, LINE)?;
         assert_eq!(&frame[..3], &[0xc0, 0xdb, 0xdc]);
         assert_eq!(rax25::unescape(&frame[1..frame.len() - 1])?[0], 0xc0);
         Ok(())
@@ -151,13 +231,27 @@ mod tests {
         assert!(Opt::try_parse_from(ARGS.into_iter().chain(["--port", "16"])).is_err());
 
         let args = Opt::try_parse_from(ARGS)?;
-        assert!(args.frame("M0XYZ-16 Hello").is_err());
-        assert!(args.frame("M0XYZ-9").is_err());
+        assert!(frame(args.port, args.from.clone(), "M0XYZ-16 Hello").is_err());
+        assert!(frame(args.port, args.from.clone(), "M0XYZ-9").is_err());
         for message in ["", "two\nlines", "café", "|", "~", "{"] {
-            assert!(args.frame(&format!("M0XYZ-9 {message}")).is_err());
+            assert!(frame(args.port, args.from.clone(), &format!("M0XYZ-9 {message}")).is_err());
         }
-        assert!(args.frame(&format!("M0XYZ-9 {}", "a".repeat(67))).is_ok());
-        assert!(args.frame(&format!("M0XYZ-9 {}", "a".repeat(68))).is_err());
+        assert!(
+            frame(
+                args.port,
+                args.from.clone(),
+                &format!("M0XYZ-9 {}", "a".repeat(67))
+            )
+            .is_ok()
+        );
+        assert!(
+            frame(
+                args.port,
+                args.from.clone(),
+                &format!("M0XYZ-9 {}", "a".repeat(68))
+            )
+            .is_err()
+        );
         Ok(())
     }
 }
