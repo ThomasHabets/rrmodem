@@ -60,3 +60,25 @@ Dire Wolf's input and Dire Wolf's output to rrmodem's input. Set `input` and
 sample rate on both sides. Configure Dire Wolf for `MODEM 1200` and a separate
 KISS TCP address. Send an AX.25 packet through either modem's KISS port zero
 and read the decoded packet from the other modem.
+
+## Send APRS messages
+
+Start rrmodem with the audio/TCP config as shown above. In a second terminal,
+start the interactive sender with your source callsign:
+
+```sh
+cargo run --example aprs-send -- --from M0ABC-7
+```
+
+At the prompt, enter a recipient callsign followed by the message:
+
+```text
+aprs> M0DEST-1 hello world
+```
+
+The sender connects before displaying the prompt and reuses that TCP connection
+until exit. Each line sends one frame. Use the arrow keys to recall previous lines,
+and press Ctrl-D or Ctrl-C to exit. The sender defaults to `127.0.0.1:7878` on
+logical KISS port `0`. Use `--kiss-address` and `--port` to select the listener and
+a configured logical port. The prompt confirms when a frame is written to the
+TCP socket.

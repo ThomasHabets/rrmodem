@@ -1,0 +1,163 @@
+//! Interactively send APRS messages through an rrmodem TCP KISS listener.
+
+use std::io::Write;
+use std::net::TcpStream;
+
+use anyhow::{Context, Result, ensure};
+use clap::Parser;
+use rax25::{Callsign, CommandResponse, Packet};
+use rustyline::{DefaultEditor, error::ReadlineError};
+
+#[derive(Parser)]
+#[command(about = "Interactively send APRS messages over TCP KISS")]
+struct Opt {
+    /// Source station callsign, optionally with an SSID.
+    #[arg(long, short = 's')]
+    from: Callsign,
+
+    /// TCP address of rrmodem's KISS listener.
+    #[arg(long, default_value = "[::1]:7878")]
+    kiss_address: String,
+
+    /// Logical KISS port configured in rrmodem.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
+    port: u8,
+}
+
+fn frame(port: u8, from: impl Into<Callsign>, line: &str) -> Result<Vec<u8>> {
+    let (recipient, message) = line
+        .trim_start()
+        .split_once(char::is_whitespace)
+        .context("enter a recipient callsign followed by a message")?;
+    let recipient = Callsign::new(recipient).context("invalid recipient callsign")?;
+    let message = message.trim_start();
+    ensure!(
+        (1..=67).contains(&message.len())
+            && message.bytes().all(|byte| {
+                (b' '..=b'~').contains(&byte) && !matches!(byte, b'|' | b'~' | b'{')
+            }),
+        "message must contain 1 to 67 printable ASCII characters, excluding |, ~, and {{"
+    );
+
+    let payload = format!(":{:<9}:{}", recipient.call(), message);
+    let mut packet = Packet::ui(from.into(), Callsign::new("APRS")?, payload);
+    packet.set_command_response(CommandResponse::Command);
+
+    // rax25 escapes the payload and supplies a port-zero data command.
+    let mut frame = rax25::escape(&packet.serialize_with_linux_extended_hint(false));
+    let command = port << 4;
+    if command == 0xc0 {
+        frame[1] = 0xdb;
+        frame.insert(2, 0xdc);
+    } else {
+        frame[1] = command;
+    }
+    Ok(frame)
+}
+
+fn connect(addr: impl std::net::ToSocketAddrs + std::fmt::Display) -> Result<TcpStream> {
+    TcpStream::connect(&addr).with_context(|| format!("connecting to KISS listener {}", addr))
+}
+
+fn main() -> Result<()> {
+    let opt = Opt::parse();
+    let mut stream = connect(&opt.kiss_address)?;
+    let mut editor = DefaultEditor::new().context("initializing the APRS prompt")?;
+    loop {
+        match editor.readline("aprs> ") {
+            Ok(line) if line.trim().is_empty() => {}
+            Ok(line) => {
+                editor.add_history_entry(line.as_str())?;
+                match frame(opt.port, opt.from.clone(), &line) {
+                    Ok(frame) => {
+                        stream.write_all(&frame).with_context(|| {
+                            format!("writing APRS frame to {}", opt.kiss_address)
+                        })?;
+                        println!("Frame written to KISS socket");
+                    }
+                    Err(error) => eprintln!("{error:#}"),
+                }
+            }
+            Err(ReadlineError::Interrupted | ReadlineError::Eof) => return Ok(()),
+            Err(error) => return Err(error).context("reading an APRS message"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rax25::{Addr, PacketType, PollFinal};
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    const ARGS: [&str; 3] = ["aprs-send", "--from", "m0abc-7"];
+    const LINE: &str = "m0xyz-9   Hello world";
+
+    #[test]
+    fn sends_two_aprs_frames_on_one_connection() -> Result<()> {
+        let mut args = Opt::try_parse_from(ARGS)?;
+        assert_eq!(args.port, 0);
+        assert_eq!(args.kiss_address, "127.0.0.1:7878");
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        args.kiss_address = listener.local_addr()?.to_string();
+        let mut sender = args.connect()?;
+
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let outgoing = args.frame(LINE)?;
+        sender.write_all(&outgoing)?;
+        let mut bytes = vec![0; outgoing.len()];
+        stream.read_exact(&mut bytes)?;
+        assert_eq!(bytes.first(), Some(&0xc0));
+        assert_eq!(bytes.last(), Some(&0xc0));
+        let frame = rax25::unescape(&bytes[1..bytes.len() - 1])?;
+        assert_eq!(frame[0], 0);
+        assert_eq!(Addr::parse(&frame[1..8])?.call(), "APRS");
+        assert_eq!(Addr::parse(&frame[8..15])?.call(), "M0ABC-7");
+        assert_eq!(frame[15], 0x03);
+        assert_eq!(&frame[17..], b":M0XYZ-9  :Hello world");
+        let packet = Packet::parse(&frame[1..], None)?;
+        assert!(packet.command_response());
+        assert!(!packet.command_response_src());
+        let PacketType::Ui(ui) = packet.packet_type() else {
+            panic!("expected AX.25 UI frame");
+        };
+        assert_eq!(ui.pid, 0xf0);
+        assert_eq!(ui.push, PollFinal::Clear);
+
+        let outgoing = args.frame("M0DEST-1 Second message")?;
+        sender.write_all(&outgoing)?;
+        bytes.resize(outgoing.len(), 0);
+        stream.read_exact(&mut bytes)?;
+        assert_eq!(bytes, outgoing);
+        Ok(())
+    }
+
+    #[test]
+    fn escapes_port_twelve_command() -> Result<()> {
+        let args = Opt::try_parse_from(ARGS.into_iter().chain(["--port", "12"]))?;
+        let frame = args.frame(LINE)?;
+        assert_eq!(&frame[..3], &[0xc0, 0xdb, 0xdc]);
+        assert_eq!(rax25::unescape(&frame[1..frame.len() - 1])?[0], 0xc0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_input() -> Result<()> {
+        assert!(Opt::try_parse_from(["aprs-send", "--from", "M0ABC-16"]).is_err());
+        assert!(Opt::try_parse_from(ARGS.into_iter().chain(["--port", "16"])).is_err());
+
+        let args = Opt::try_parse_from(ARGS)?;
+        assert!(args.frame("M0XYZ-16 Hello").is_err());
+        assert!(args.frame("M0XYZ-9").is_err());
+        for message in ["", "two\nlines", "café", "|", "~", "{"] {
+            assert!(args.frame(&format!("M0XYZ-9 {message}")).is_err());
+        }
+        assert!(args.frame(&format!("M0XYZ-9 {}", "a".repeat(67))).is_ok());
+        assert!(args.frame(&format!("M0XYZ-9 {}", "a".repeat(68))).is_err());
+        Ok(())
+    }
+}
