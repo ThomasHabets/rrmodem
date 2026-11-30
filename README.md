@@ -33,6 +33,7 @@ the traditional 9600-baud receiver and defaults to
 
 Audio defaults to the system input and output at 48000 Hz. Set `input` and
 `output` in the `audio` block to device name substrings or `host:device` IDs.
+Run `rrmodem --list-audio` to see the device IDs for each setting.
 Configure an existing rigctld server with
 `rigctld { address: "127.0.0.1:4532" ptt_delay_ms: 200 ptt_tail_ms: 100 }`.
 Put the block at the top level for either backend, or inside `device.sdr` for

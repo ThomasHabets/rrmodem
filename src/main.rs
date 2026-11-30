@@ -8,15 +8,73 @@ use clap::Parser;
 #[command(version, about = "Software-defined KISS modem")]
 struct Opt {
     /// Asciiproto configuration file.
-    #[arg(short, long)]
-    config: std::path::PathBuf,
+    #[arg(short, long, required_unless_present = "list_audio")]
+    config: Option<std::path::PathBuf>,
+
+    /// List device IDs for the audio input and output settings.
+    #[arg(long, conflicts_with = "config")]
+    list_audio: bool,
 }
 
 fn main() -> anyhow::Result<()> {
-    let path = Opt::parse().config;
+    let opt = Opt::parse();
+    if opt.list_audio {
+        return list_audio();
+    }
+    let path = opt.config.expect("clap requires a config file");
     let config = config::load(&path)?;
     anyhow::Context::with_context(config.check_features(), || {
         format!("config {}", path.display())
     })?;
     modem::run(&config)
+}
+
+#[cfg(feature = "audio")]
+fn list_audio() -> anyhow::Result<()> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let mut found = false;
+    for host_id in cpal::available_hosts() {
+        let host = match cpal::host_from_id(host_id) {
+            Ok(host) => host,
+            Err(error) => {
+                eprintln!("Could not open audio backend {host_id}: {error}");
+                continue;
+            }
+        };
+        let devices = match host.devices() {
+            Ok(devices) => devices,
+            Err(error) => {
+                eprintln!("Could not list audio devices on {host_id}: {error}");
+                continue;
+            }
+        };
+        for device in devices {
+            let id = match device.id() {
+                Ok(id) => id,
+                Err(error) => {
+                    eprintln!("Could not get audio device ID on {host_id}: {error}");
+                    continue;
+                }
+            };
+            for (direction, supported) in [
+                ("input", device.supports_input()),
+                ("output", device.supports_output()),
+            ] {
+                if supported {
+                    println!("{direction}: {id}");
+                    found = true;
+                }
+            }
+        }
+    }
+    if !found {
+        println!("No audio devices found.");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "audio"))]
+fn list_audio() -> anyhow::Result<()> {
+    anyhow::bail!("--list-audio requires building with --features audio")
 }

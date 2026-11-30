@@ -11,6 +11,7 @@ keywords = ["amateur", "radio" ]
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4", features = ["derive"] }
+cpal = { version = "0.18.2", optional = true }
 ctrlc = "3.4"
 libc = { version = "0.2", optional = true }
 log = "0.4"
@@ -31,7 +32,7 @@ nix = { version = "0.31", features = ["term"] }
 
 [features]
 default = ["audio", "pipewire", "soapysdr", "nix"]
-audio = ["rustradio/audio"]
+audio = ["rustradio/audio", "dep:cpal"]
 nix = ["dep:libc", "dep:nix"]
 pipewire = ["audio", "rustradio/pipewire"]
 soapysdr = ["dep:soapysdr", "rustradio/soapysdr"]
