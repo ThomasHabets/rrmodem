@@ -10,16 +10,19 @@ use rustradio::blocks::{Map, Tee};
 use rustradio::graph::GraphBuildExt;
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::ReadStream;
+#[cfg(feature = "soapysdr")]
+use rustradio::stream::TagValue;
 
+/// Device samples and an optional channel-busy stream for the KISS encoder.
 pub(super) type Receive<T> = (ReadStream<T>, Option<ReadStream<u8>>);
 
-/// Shared with the audio sink's transmit-control callback. Its lifetime is one
-/// modem graph, so a restarted session always begins with transmission idle.
+/// Shared between device TX and RX paths to combine transmit and receive busy
+/// state. Its lifetime is one modem graph, so a restarted session starts idle.
 #[derive(Clone, Default)]
 pub(super) struct Transmit(Arc<AtomicBool>);
 
 impl Transmit {
-    #[cfg(any(feature = "audio", test))]
+    #[cfg(any(feature = "audio", feature = "soapysdr", test))]
     pub(super) fn set(&self, active: bool) {
         self.0.store(active, Ordering::Relaxed);
     }
@@ -27,6 +30,46 @@ impl Transmit {
     fn active(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+}
+
+/// Track tagged I/Q bursts when the ordinary SoapySDR sink is used without
+/// rigctld. The sink consumes this stream in order, so KISS busy follows TX.
+#[cfg(feature = "soapysdr")]
+pub(super) fn track_transmit<T: Sample>(
+    graph: &mut MTGraph,
+    input: ReadStream<T>,
+    transmit: Option<Transmit>,
+) -> Result<ReadStream<T>> {
+    let Some(transmit) = transmit else {
+        return Ok(input);
+    };
+    let mut remaining = 0usize;
+    let (map, output) =
+        rustradio::blocks::Map::new(input, "TrackTransmitBusy", move |sample, tags| {
+            if remaining == 0 {
+                remaining = tags
+                    .iter()
+                    .find_map(|tag| match tag.val() {
+                        TagValue::U64(length) if tag.key() == super::tx::BURST_LENGTH => {
+                            usize::try_from(*length).ok()
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if remaining > 0 {
+                    transmit.set(true);
+                }
+            }
+            if remaining > 0 {
+                remaining -= 1;
+                if remaining == 0 {
+                    transmit.set(false);
+                }
+            }
+            (sample, tags)
+        })?;
+    graph.add(map);
+    Ok(output)
 }
 
 /// A 10 ms power average with 3 dB of clearance hysteresis. Power is relative

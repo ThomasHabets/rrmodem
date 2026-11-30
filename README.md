@@ -1,6 +1,6 @@
 # rrmodem
 
-Bell 202 software modem with a KISS interface.
+Bell 202 and G3RUH software modem with a KISS interface.
 
 Build with Rust and `protoc` (the `protobuf-compiler` package on Debian and
 Ubuntu). The default features also need the ALSA, JACK, PipeWire, and SoapySDR
@@ -20,15 +20,26 @@ requires an explicit, unique `port` from 0 to 15 and a modem block. The TCP
 address in `kiss.tcp_listen` sets the listening socket independently of these
 logical numbers. KISS data addressed to an unconfigured port is dropped.
 Repeat the `kiss` block to expose the same modem through multiple TCP or TTY
-endpoints. Configured Bell 202 ports share transmission. Each has its own receive
-settings and emits a frame on its own port when it decodes a packet.
+endpoints. Each port has its own receive settings and emits a KISS frame on
+its configured port when it decodes a packet. Transmit packets from either
+modem are sent in queue order through one device sink, one waveform at a time.
+
+The [mixed audio config](example-configs/mixed.conf) uses Bell 202 on KISS
+port 0 and G3RUH on port 1. The same port entries work with SoapySDR.
+G3RUH audio requires a radio's 9600-baud discriminator output and direct
+modulation input, with an audio sample rate of at least 32000 Hz. G3RUH uses
+the traditional 9600-baud receiver and defaults to
+`symbol_max_deviation: 0.1` and `symbol_taps: [1.0]`.
 
 Audio defaults to the system input and output at 48000 Hz. Set `input` and
 `output` in the `audio` block to device name substrings or `host:device` IDs.
-For audio, configure an existing rigctld server at the top level with
+Configure an existing rigctld server with
 `rigctld { address: "127.0.0.1:4532" ptt_delay_ms: 200 ptt_tail_ms: 100 }`.
-The lead and tail each default to 100 ms. SDR PTT via rigctld requires
-transmit control support in rustradio's SoapySDR sink. SDR mode requires `driver` and
+Put the block at the top level for either backend, or inside `device.sdr` for
+SDR. The lead and tail each default to 100 ms. With SDR, PTT releases after
+the driver reports burst completion and the tail delay elapses. This requires
+a SoapySDR driver that reports TX end-of-burst status.
+SDR mode requires `driver` and
 `frequency_hz`; it defaults to 300000 Hz sample rate and zero normalized output
 gain. Bell 202 defaults to `symbol_max_deviation: 0.5` and
 `symbol_taps: [0.5, 0.5]`.

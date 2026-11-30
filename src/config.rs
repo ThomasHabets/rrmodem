@@ -6,28 +6,86 @@ mod proto {
     include!(concat!(env!("OUT_DIR"), "/rrmodem.rs"));
 }
 
+#[cfg(feature = "soapysdr")]
+pub(crate) use proto::Sdr;
 pub(crate) use proto::device::Backend as Device;
 pub(crate) use proto::kiss::Endpoint;
-pub(crate) use proto::{Audio, Rigctld, Sdr};
+pub(crate) use proto::{Audio, Rigctld};
 
+/// Validated settings used to start the KISS endpoints and build each device session.
 pub(crate) struct Config {
     pub device: Device,
     pub endpoints: Vec<Endpoint>,
     pub rigctld: Option<Rigctld>,
-    pub ports: Vec<(u8, Bell202)>,
+    pub ports: Vec<(u8, Modem)>,
     pub verbose: usize,
 }
 
-pub(crate) struct Bell202 {
+/// Per-port modem settings, selected by the config’s modem variant.
+pub(crate) enum Modem {
+    Bell202(SymbolTiming),
+    G3ruh(SymbolTiming),
+    #[cfg(test)]
+    Test,
+}
+
+/// Clock recovery settings used independently by each AX.25 receive port.
+pub(crate) struct SymbolTiming {
     pub symbol_max_deviation: f32,
     pub symbol_taps: Vec<f32>,
 }
 
-impl Default for Bell202 {
+impl Default for Modem {
     fn default() -> Self {
-        Self {
+        Self::Bell202(SymbolTiming {
             symbol_max_deviation: 0.5,
             symbol_taps: vec![0.5, 0.5],
+        })
+    }
+}
+
+impl Modem {
+    pub fn g3ruh() -> Self {
+        Self::G3ruh(SymbolTiming {
+            symbol_max_deviation: 0.1,
+            symbol_taps: vec![1.0],
+        })
+    }
+
+    pub fn kind(&self) -> ModemKind {
+        match self {
+            Self::Bell202(_) => ModemKind::Bell202,
+            Self::G3ruh(_) => ModemKind::G3ruh,
+            #[cfg(test)]
+            Self::Test => ModemKind::Test,
+        }
+    }
+
+    fn timing_mut(&mut self) -> &mut SymbolTiming {
+        match self {
+            Self::Bell202(timing) | Self::G3ruh(timing) => timing,
+            #[cfg(test)]
+            Self::Test => unreachable!("test modem has no wire config"),
+        }
+    }
+}
+
+/// Identifies the DSP builders and groups ports that can share modem processing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModemKind {
+    Bell202,
+    G3ruh,
+    #[cfg(test)]
+    Test,
+}
+
+impl ModemKind {
+    pub fn baud(self) -> usize {
+        match self {
+            Self::Bell202 => 1200,
+            Self::G3ruh => 9600,
+            #[cfg(test)]
+            Self::Test => unreachable!("test modem has no symbol clock"),
         }
     }
 }
@@ -53,7 +111,7 @@ fn parse(text: &str) -> Result<Config> {
     match &device {
         Device::Audio(audio) => {
             if let Some(threshold) = audio.busy_threshold_db {
-                crate::bell202::validate_busy_threshold(threshold)
+                crate::modem::validate_busy_threshold(threshold)
                     .context("device.audio.busy_threshold_db")?;
             }
             ensure!(
@@ -63,7 +121,7 @@ fn parse(text: &str) -> Result<Config> {
         }
         Device::Sdr(sdr) => {
             if let Some(threshold) = sdr.busy_threshold_db {
-                crate::bell202::validate_busy_threshold(threshold)
+                crate::modem::validate_busy_threshold(threshold)
                     .context("device.sdr.busy_threshold_db")?;
             }
             ensure!(
@@ -138,25 +196,46 @@ fn parse(text: &str) -> Result<Config> {
             !ports.iter().any(|(number, _)| *number == port),
             "duplicate KISS port {port}"
         );
-        let proto::kiss_port::Modem::Bell202(settings) = entry
+        use proto::kiss_port::Modem as WireModem;
+        let (mut modem, deviation, taps) = match entry
             .modem
-            .with_context(|| format!("KISS port {port} requires modem settings"))?;
-        let mut bell202 = Bell202::default();
-        if let Some(deviation) = settings.symbol_max_deviation {
+            .with_context(|| format!("KISS port {port} requires modem settings"))?
+        {
+            WireModem::Bell202(settings) => (
+                Modem::default(),
+                settings.symbol_max_deviation,
+                settings.symbol_taps,
+            ),
+            WireModem::G3ruh(settings) => (
+                Modem::g3ruh(),
+                settings.symbol_max_deviation,
+                settings.symbol_taps,
+            ),
+        };
+        if let Some(deviation) = deviation {
             ensure!(
-                (0.0..=50000.0 / 1200.0 - 1.0).contains(&deviation),
+                (0.0..=50000.0 / modem.kind().baud() as f32 - 1.0).contains(&deviation),
                 "KISS port {port}: invalid symbol_max_deviation"
             );
-            bell202.symbol_max_deviation = deviation;
+            modem.timing_mut().symbol_max_deviation = deviation;
         }
-        if !settings.symbol_taps.is_empty() {
+        if !taps.is_empty() {
             ensure!(
-                settings.symbol_taps.iter().all(|tap| tap.is_finite()),
+                taps.iter().all(|tap| tap.is_finite()),
                 "KISS port {port}: symbol_taps must be finite"
             );
-            bell202.symbol_taps = settings.symbol_taps;
+            modem.timing_mut().symbol_taps = taps;
         }
-        ports.push((port, bell202));
+        ports.push((port, modem));
+    }
+    if let Device::Audio(audio) = &device {
+        ensure!(
+            audio.sample_rate_hz.unwrap_or(48000) >= 32000
+                || !ports
+                    .iter()
+                    .any(|(_, modem)| modem.kind() == ModemKind::G3ruh),
+            "G3RUH requires device.audio.sample_rate_hz of at least 32000"
+        );
     }
     let verbose = rustradio::parse_verbosity(raw.verbosity.as_deref().unwrap_or("info"))
         .map_err(|error| anyhow!("verbosity: {error}"))?;
@@ -192,10 +271,6 @@ impl Config {
                 sdr.rigctld.is_none() || self.rigctld.is_none(),
                 "configure rigctld in one location"
             );
-            ensure!(
-                sdr.rigctld.is_none() && self.rigctld.is_none(),
-                "SDR rigctld requires transmit control support in rustradio's SoapySDR sink"
-            );
         }
         Ok(())
     }
@@ -211,7 +286,10 @@ mod tests {
         assert!(matches!(audio.device, Device::Audio(_)));
         assert!(matches!(audio.endpoints[0], Endpoint::TcpListen(_)));
         assert_eq!(audio.ports[0].0, 0);
-        assert_eq!(audio.ports[0].1.symbol_taps, [0.5, 0.5]);
+        let Modem::Bell202(timing) = &audio.ports[0].1 else {
+            panic!("expected Bell 202")
+        };
+        assert_eq!(timing.symbol_taps, [0.5, 0.5]);
         assert_eq!(audio.check_features().is_ok(), cfg!(feature = "audio"));
         let sdr = parse(include_str!("../example-configs/sdr.conf"))?;
         assert!(matches!(sdr.device, Device::Sdr(_)));
@@ -267,6 +345,41 @@ mod tests {
         )?;
         assert_eq!(config.endpoints.len(), 2);
         assert_eq!(config.rigctld.unwrap().address, "127.0.0.1:4532");
+        Ok(())
+    }
+
+    #[cfg(feature = "soapysdr")]
+    #[test]
+    fn sdr_accepts_rigctld_in_either_location() -> Result<()> {
+        let kiss = r#"kiss { tcp_listen: "127.0.0.1:7878" } kiss_ports { port: 0 bell202 {} }"#;
+        let sdr = r#"driver: "uhd" frequency_hz: 144800000"#;
+        let rig = r#"rigctld { address: "127.0.0.1:4532" }"#;
+        parse(&format!("device {{ sdr {{ {sdr} }} }} {rig} {kiss}"))?.check_features()?;
+        let nested = format!("device {{ sdr {{ {sdr} {rig} }} }} {kiss}");
+        parse(&nested)?.check_features()?;
+        assert!(
+            parse(&format!("{nested} {rig}"))?
+                .check_features()
+                .is_err_and(|error| error
+                    .to_string()
+                    .contains("configure rigctld in one location"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn validates_mixed_modems_and_g3ruh_audio_rate() -> Result<()> {
+        let text = include_str!("../example-configs/mixed.conf");
+        let config = parse(text)?;
+        assert_eq!(config.ports.len(), 2);
+        assert!(config.ports[0].1.kind() == ModemKind::Bell202);
+        let Modem::G3ruh(g3ruh) = &config.ports[1].1 else {
+            panic!("expected G3RUH")
+        };
+        assert_eq!(g3ruh.symbol_max_deviation, 0.1);
+        assert_eq!(g3ruh.symbol_taps, [1.0]);
+        assert!(parse(&text.replace("48000", "24000")).is_err());
+        assert!(parse(&text.replace("g3ruh {}", "g3ruh { symbol_max_deviation: 5 }")).is_err());
         Ok(())
     }
 

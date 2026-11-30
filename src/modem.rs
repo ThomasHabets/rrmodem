@@ -1,0 +1,866 @@
+//! Shared modem graph, device, and KISS session management.
+use std::io::{Read, Write};
+
+use crate::config::{Audio, Config, Device, Endpoint, Modem, ModemKind, Rigctld};
+use anyhow::{Context, Result};
+use log::info;
+use rustradio::block::{Block, BlockEOF, BlockName, BlockRet};
+use rustradio::stream::{NCReadStream, NCWriteStream, Tag, TagValue};
+
+pub(crate) use busy::validate_busy_threshold;
+use rustradio::Float;
+use rustradio::blockchain;
+use rustradio::blocks::*;
+use rustradio::graph::{GraphBuild, GraphBuildExt, GraphRunner, GraphStats};
+use rustradio::mtgraph::MTGraph;
+use rustradio::stream::ReadStream;
+
+mod ax25;
+mod bell202;
+mod busy;
+mod g3ruh;
+mod tx;
+
+#[cfg(feature = "soapysdr")]
+mod keyed_sdr;
+#[cfg(any(feature = "audio", feature = "soapysdr", test))]
+mod rigctld;
+
+/// The graph’s byte-stream interface to the KISS hub, with writer first.
+type KissIo = (Box<dyn Write + Send>, Box<dyn Read + Send>);
+
+mod kiss_hub;
+
+const RX_RATE: usize = 50000;
+const DEFAULT_PTT_LEAD: std::time::Duration = std::time::Duration::from_millis(100);
+const DEFAULT_PTT_TAIL: std::time::Duration = std::time::Duration::from_millis(100);
+const DEFAULT_AUDIO_RATE: u32 = 48000;
+const DEFAULT_IQ_SAMPLE_RATE: u32 = 300_000;
+
+// Get a master and slave for a TTY-backed KISS session.
+#[cfg(feature = "nix")]
+fn get_kiss_tty(
+    path: impl AsRef<std::path::Path>,
+) -> Result<(std::fs::File, std::os::fd::OwnedFd)> {
+    use nix::pty::{OpenptyResult, openpty};
+    use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+    use std::ffi::CStr;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+
+    let path = path.as_ref();
+    let OpenptyResult { master, slave } = openpty(None, None)?;
+
+    // SAFETY: master is a valid PTY descriptor exclusively owned here.
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+
+    // KISS is binary. Disable line buffering, echo, and byte translation
+    // before exposing the slave to clients.
+    let mut settings = tcgetattr(&slave)?;
+    cfmakeraw(&mut settings);
+    tcsetattr(&slave, SetArg::TCSANOW, &settings)?;
+
+    // SAFETY:
+    // Input is from a successful openpty().
+    let ptr = unsafe { libc::ptsname(master.as_raw_fd()) };
+    if ptr.is_null() {
+        return Err(anyhow::Error::msg(
+            "ptsname() on newly created TTY returned NULL",
+        ));
+    }
+
+    let slave_name = {
+        // SAFETY:
+        // We have checked for null above.
+        let cstr = unsafe { CStr::from_ptr(ptr) };
+        match cstr.to_str() {
+            Ok(s) => s.to_owned(),
+            Err(err) => {
+                log::warn!("Invalid UTF-8 in C string, reverting to lossy: {err}");
+                cstr.to_string_lossy().into_owned()
+            }
+        }
+    };
+
+    info!("Slave tty device: {slave_name}");
+    if let Err(e) = std::os::unix::fs::symlink(&slave_name, path) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists || !path.symlink_metadata()?.is_symlink() {
+            Err(rustradio::Error::file_io(e, path))?;
+        }
+        log::trace!(
+            "Symlink {} already exists. Attempting to delete it",
+            path.display()
+        );
+        std::fs::remove_file(path).map_err(|e| rustradio::Error::file_io(e, path))?;
+        std::os::unix::fs::symlink(slave_name, path)
+            .map_err(|e| rustradio::Error::file_io(e, path))?;
+    }
+    Ok((File::from(master), slave))
+}
+
+// Resample from whatever the input is into the comfortable RX IF rate.
+fn resample<T: rustradio::Sample>(
+    g: &mut MTGraph,
+    prev: ReadStream<T>,
+    rate: usize,
+) -> Result<ReadStream<T>> {
+    if rate == RX_RATE {
+        return Ok(prev);
+    }
+    Ok(blockchain![
+        g,
+        prev,
+        RationalResampler::builder()
+            .deci(rate)
+            .interp(RX_RATE)
+            .build(prev)?
+    ])
+}
+
+/// A logical KISS port number and its validated modem settings.
+type Port = (u8, Modem);
+/// KISS port and decoded packet streams used for KISS output.
+type Received = Vec<(u8, NCReadStream<Vec<u8>>)>;
+/// Build a persistent branch from raw KISS payloads to device-rate waveform PDUs.
+type TxBuilder<T> =
+    fn(&mut MTGraph, NCReadStream<Vec<u8>>, usize) -> rustradio::Result<NCReadStream<Vec<T>>>;
+/// Build receive paths for a group of ports that share one modulation.
+type RxBuilder<T> = fn(&mut MTGraph, ReadStream<T>, usize, &[&Port]) -> Result<Received>;
+
+/// Graph builders for one device sample type.
+struct Backend<T> {
+    tx: TxBuilder<T>,
+    rx: RxBuilder<T>,
+}
+
+/// A modulation’s entry points for the audio and SDR graph builders.
+struct Builders {
+    audio: Backend<Float>,
+    #[cfg(any(feature = "soapysdr", test))]
+    iq: Backend<rustradio::Complex>,
+}
+
+impl ModemKind {
+    fn builders(self) -> &'static Builders {
+        match self {
+            Self::Bell202 => &bell202::BUILDERS,
+            Self::G3ruh => &g3ruh::BUILDERS,
+            #[cfg(test)]
+            Self::Test => &tests::TEST_BUILDERS,
+        }
+    }
+}
+
+fn audio_backend(kind: ModemKind) -> &'static Backend<Float> {
+    &kind.builders().audio
+}
+
+#[cfg(any(feature = "soapysdr", test))]
+fn iq_backend(kind: ModemKind) -> &'static Backend<rustradio::Complex> {
+    &kind.builders().iq
+}
+
+fn port_groups(ports: &[Port]) -> Vec<(ModemKind, Vec<&Port>)> {
+    let mut groups: Vec<(ModemKind, Vec<&Port>)> = Vec::new();
+    for port in ports {
+        let kind = port.1.kind();
+        if let Some((_, group)) = groups.iter_mut().find(|(existing, _)| *existing == kind) {
+            group.push(port);
+        } else {
+            groups.push((kind, vec![port]));
+        }
+    }
+    groups
+}
+
+/// Give each modulation access to the device stream and merge its decoded packets.
+fn receive<T: rustradio::Sample>(
+    g: &mut MTGraph,
+    input: ReadStream<T>,
+    rate: usize,
+    busy: Option<ReadStream<u8>>,
+    ports: &[Port],
+    backend: impl Fn(ModemKind) -> &'static Backend<T>,
+) -> Result<ReadStream<u8>> {
+    let groups = port_groups(ports);
+    let (last, others) = groups.split_last().expect("validated KISS ports");
+    let mut input = input;
+    let mut inputs = Vec::with_capacity(ports.len());
+    for (kind, group) in others {
+        let (tee, branch, rest) = Tee::new(input)?;
+        g.add(tee);
+        inputs.extend((backend(*kind).rx)(g, branch, rate, group)?);
+        input = rest;
+    }
+    inputs.extend((backend(last.0).rx)(g, input, rate, &last.1)?);
+    let (output, packets) = rustradio::stream::new_nocopy_stream();
+    g.add(ReceivePackets {
+        inputs,
+        output,
+        next: 0,
+    });
+    let (encoder, prev) = KissEncode::new(packets);
+    let encoder = match busy {
+        Some(busy) => encoder.with_busy(busy),
+        None => encoder,
+    };
+    g.add(encoder);
+    Ok(blockchain![g, prev, PduToStream::new(prev)?])
+}
+
+/// Merge ready packets round-robin and label them with their logical KISS ports.
+struct ReceivePackets {
+    inputs: Vec<(u8, NCReadStream<Vec<u8>>)>,
+    output: NCWriteStream<Vec<u8>>,
+    next: usize,
+}
+
+impl BlockName for ReceivePackets {
+    fn block_name(&self) -> &str {
+        "ReceivePackets"
+    }
+}
+
+impl BlockEOF for ReceivePackets {
+    fn eof(&mut self) -> bool {
+        self.inputs.iter().all(|(_, input)| input.eof())
+    }
+}
+
+impl Block for ReceivePackets {
+    fn work(&mut self) -> rustradio::Result<BlockRet<'_>> {
+        if self.output.remaining() == 0 {
+            return Ok(BlockRet::WaitForStream(&self.output, 1));
+        }
+        for offset in 0..self.inputs.len() {
+            let index = (self.next + offset) % self.inputs.len();
+            let (port, input) = &self.inputs[index];
+            if let Some((packet, mut tags)) = input.pop() {
+                tags.insert(
+                    0,
+                    Tag::new(0, "KissEncode:port", TagValue::U64((*port).into())),
+                );
+                self.output.push(packet, tags);
+                self.next = (index + 1) % self.inputs.len();
+                return Ok(BlockRet::Again);
+            }
+        }
+        if self.eof() {
+            Ok(BlockRet::EOF)
+        } else if self.inputs.len() == 1 {
+            Ok(BlockRet::WaitForStream(&self.inputs[0].1, 1))
+        } else {
+            // The API doesn't support waiting for "any of these".
+            Ok(BlockRet::Pending)
+        }
+    }
+}
+
+// Connect rx and tx rustradio graph components for audio device.
+#[cfg(feature = "audio")]
+fn connect_audio(
+    g: &mut MTGraph,
+    opt: &Audio,
+    rig_config: Option<&Rigctld>,
+    tx: ReadStream<Float>,
+    transmit: Option<busy::Transmit>,
+) -> Result<busy::Receive<Float>> {
+    let mut sink = AudioSink::builder();
+    let mut rig = rig_config
+        .map(|rig| rigctld::Rigctld::connect(&rig.address))
+        .transpose()?;
+    if rig.is_some() || transmit.is_some() {
+        let callback_transmit = transmit.clone();
+        let lead = rig_config
+            .and_then(|rig| rig.ptt_delay_ms)
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(DEFAULT_PTT_LEAD);
+        let tail = rig_config
+            .and_then(|rig| rig.ptt_tail_ms)
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(DEFAULT_PTT_TAIL);
+        sink = sink.transmit_control(move |on| {
+            // Assert before key-on and its lead delay. Release only after
+            // playback, the tail delay, and successful key-off have completed.
+            if on && let Some(transmit) = &callback_transmit {
+                transmit.set(true);
+            }
+            if let Some(rig) = &mut rig {
+                if !on {
+                    std::thread::sleep(tail);
+                }
+                rig.set_ptt(on)
+                    .map_err(|e| rustradio::Error::msg(format!("rigctld PTT: {e:#}")))?;
+                if on {
+                    std::thread::sleep(lead);
+                }
+            }
+            if !on && let Some(transmit) = &callback_transmit {
+                transmit.set(false);
+            }
+            Ok(())
+        });
+    }
+    if let Some(name) = &opt.output {
+        sink = sink.device(name);
+    }
+    let cancel = g.cancel_token();
+    // Stop reception only after playback drains and PTT has been released.
+    g.add(sink.on_eof(move || cancel.cancel()).build(
+        tx,
+        u64::from(opt.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE)),
+    )?);
+    let mut source = AudioSource::builder();
+    if let Some(name) = &opt.input {
+        source = source.device(name);
+    }
+    let (source, rx) = source.build(u64::from(opt.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE)))?;
+    g.add(source);
+    busy::tap(
+        g,
+        rx,
+        f64::from(opt.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE)),
+        opt.busy_threshold_db,
+        transmit,
+        |sample| f64::from(sample).powi(2),
+    )
+}
+
+#[cfg(not(feature = "audio"))]
+fn connect_audio(
+    _g: &mut MTGraph,
+    _opt: &Audio,
+    _rig_config: Option<&Rigctld>,
+    _tx: ReadStream<Float>,
+    _transmit: Option<busy::Transmit>,
+) -> Result<busy::Receive<Float>> {
+    anyhow::bail!("audio mode requires building with --features audio")
+}
+
+// Connect rx and tx rustradio graph components for SDR device.
+#[cfg(feature = "soapysdr")]
+fn connect_sdr(
+    g: &mut MTGraph,
+    opt: &crate::config::Sdr,
+    tx: ReadStream<rustradio::Complex>,
+    rig_config: Option<&Rigctld>,
+    transmit: Option<busy::Transmit>,
+) -> Result<busy::Receive<rustradio::Complex>> {
+    let dev = soapysdr::Device::new(opt.driver.as_str())?;
+    let freq = opt.frequency_hz;
+    let sample_rate = f64::from(opt.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE));
+    let cancel = g.cancel_token();
+    if let Some(rig) = rig_config {
+        g.add(keyed_sdr::Sink::new(
+            &dev,
+            opt,
+            tx,
+            rig,
+            transmit.clone(),
+            cancel,
+        )?);
+    } else {
+        let tx = busy::track_transmit(g, tx, transmit.clone())?;
+        g.add(
+            SoapySdrSink::builder(&dev, freq, sample_rate)
+                .ogain(opt.output_gain.unwrap_or(0.0))?
+                .on_eof(move || cancel.cancel())
+                .build(tx)?,
+        );
+    }
+    let prev = blockchain![
+        g,
+        prev,
+        SoapySdrSource::builder(&dev, freq, sample_rate).build()?,
+        FftFilter::new(
+            prev,
+            rustradio::fir::low_pass_complex(
+                sample_rate as Float,
+                20_000.0,
+                100.0,
+                &rustradio::window::WindowType::Hamming,
+            )?
+        )?,
+    ];
+    busy::tap(
+        g,
+        prev,
+        sample_rate,
+        opt.busy_threshold_db,
+        transmit,
+        |sample| f64::from(sample.re).powi(2) + f64::from(sample.im).powi(2),
+    )
+}
+
+pub(crate) fn run(config: &Config) -> Result<()> {
+    stderrlog::new()
+        .module(module_path!())
+        .module("rustradio")
+        .module("soapysdr")
+        .quiet(false)
+        .verbosity(config.verbose)
+        .timestamp(stderrlog::Timestamp::Second)
+        .init()?;
+    #[cfg(feature = "soapysdr")]
+    soapysdr::configure_logging();
+
+    let stop = rustradio::graph::CancellationToken::new();
+    let active = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<rustradio::graph::CancellationToken>,
+    ));
+
+    {
+        let signal_stop = stop.clone();
+        let signal_active = active.clone();
+        ctrlc::set_handler(move || {
+            eprintln!("Received Ctrl+C!");
+            signal_stop.cancel();
+            if let Some(cancel) = signal_active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                cancel.cancel();
+            }
+        })?;
+    }
+
+    let session = |io| {
+        let mut graph = MTGraph::new();
+        *active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(graph.cancel_token());
+        if stop.is_canceled() {
+            graph.cancel_token().cancel();
+        }
+        let result = run_session(config, io, &mut graph);
+        *active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        result
+    };
+    let mut listeners = Vec::new();
+    #[allow(unused_mut)]
+    let mut ttys = Vec::new();
+    #[cfg(feature = "nix")]
+    let mut slaves = Vec::new();
+    for endpoint in &config.endpoints {
+        match endpoint {
+            Endpoint::TcpListen(address) => {
+                listeners.push(
+                    std::net::TcpListener::bind(address)
+                        .with_context(|| format!("binding KISS listener {address}"))?,
+                );
+            }
+            #[cfg(feature = "nix")]
+            Endpoint::Tty(path) => {
+                let (master, slave) =
+                    get_kiss_tty(path).with_context(|| format!("opening KISS TTY {path}"))?;
+                ttys.push(master);
+                slaves.push(slave);
+            }
+            #[cfg(not(feature = "nix"))]
+            Endpoint::Tty(_) => anyhow::bail!("kiss.tty requires the nix build feature"),
+        }
+    }
+    kiss_hub::serve(listeners, ttys, &stop, session, || {
+        if let Some(cancel) = active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            cancel.cancel();
+        }
+    })
+}
+
+/// Run one device graph for the clients in this KISS session. The transmit
+/// sink signals cancellation after the outgoing stream has drained.
+fn run_session(config: &Config, io: KissIo, g: &mut MTGraph) -> Result<()> {
+    info!("Setting up device");
+    let (kiss, rx) = io;
+    let (source, input) = ReaderSource::new(rx)?;
+    g.add(source);
+    let packets = tx::packets(g, input);
+    let output = match &config.device {
+        Device::Audio(audio) => {
+            let rate = audio.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE) as usize;
+            let tx = tx::serialize(g, packets, &config.ports, rate, audio_backend)?;
+            let transmit = (!audio.full_duplex).then(busy::Transmit::default);
+            let (rx, busy) = connect_audio(g, audio, config.rigctld.as_ref(), tx, transmit)?;
+            receive(g, rx, rate, busy, &config.ports, audio_backend)?
+        }
+        Device::Sdr(sdr) => {
+            #[cfg(feature = "soapysdr")]
+            {
+                let rate = sdr.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE) as usize;
+                let tx = tx::serialize(g, packets, &config.ports, rate, iq_backend)?;
+                let transmit = Some(busy::Transmit::default());
+                let (rx, busy) = connect_sdr(
+                    g,
+                    sdr,
+                    tx,
+                    sdr.rigctld.as_ref().or(config.rigctld.as_ref()),
+                    transmit,
+                )?;
+                receive(g, rx, rate, busy, &config.ports, iq_backend)?
+            }
+            #[cfg(not(feature = "soapysdr"))]
+            {
+                let _ = sdr;
+                anyhow::bail!("SDR mode requires building with --features soapysdr");
+            }
+        }
+    };
+    g.add(WriterSink::new(output, kiss));
+    g.run()?;
+    println!("{}", g.generate_stats().expect("failed to generate stats"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) static TEST_BUILDERS: Builders = Builders {
+        audio: Backend {
+            tx: |g, prev, _| {
+                Ok(blockchain![
+                    g,
+                    prev,
+                    NCMap::new(prev, "test_encode", |bytes: Vec<u8>, tags| {
+                        vec![(bytes.into_iter().map(Float::from).collect(), tags)]
+                    })
+                ])
+            },
+            rx: |g, input, _, ports| {
+                let prev = tx::collect(g, input, rustradio::pdu_to_stream::TAG_START, &[]);
+                let packets = blockchain![
+                    g,
+                    prev,
+                    NCMap::new(prev, "test_decode", |samples: Vec<Float>, tags| {
+                        vec![(
+                            samples.into_iter().map(|sample| sample as u8).collect(),
+                            tags,
+                        )]
+                    })
+                ];
+                Ok(vec![(ports[0].0, packets)])
+            },
+        },
+        iq: Backend {
+            tx: |_, _, _| unreachable!("test codec uses audio"),
+            rx: |_, _, _, _| unreachable!("test codec uses audio"),
+        },
+    };
+
+    #[test]
+    fn routes_raw_packets_for_a_modem_with_its_own_framing() -> Result<()> {
+        let ports = [(0, Modem::default()), (2, Modem::Test)];
+        let rate = 48000;
+        let raw = [0xc0, 0xdb, 7];
+        let wire = kiss_on_port(&raw, 2);
+        let bell = kiss_on_port(&packet(), 0);
+        let bell_samples = modulate_with(bell.clone(), rate, &ports, audio_backend)?;
+        let mixed = modulate_with([wire.clone(), bell].concat(), rate, &ports, audio_backend)?;
+        let mut expected = raw.map(Float::from).to_vec();
+        expected.extend(bell_samples);
+        assert_eq!(mixed, expected);
+
+        let mut g = MTGraph::new();
+        let (writer, packets) = rustradio::stream::new_nocopy_stream();
+        writer.push(raw.map(Float::from).to_vec(), []);
+        drop(writer);
+        let input = blockchain![g, prev, PduToStream::new(packets)?];
+        let output = receive(
+            &mut g,
+            input,
+            rate as usize,
+            None,
+            &ports[1..],
+            audio_backend,
+        )?;
+        let sink = VectorSink::new(output, 100);
+        let hook = sink.hook();
+        g.add(sink);
+        g.run()?;
+        assert_eq!(hook.data().samples(), wire);
+        Ok(())
+    }
+
+    fn packet() -> Vec<u8> {
+        let mut packet: Vec<_> = b"APRS  ".iter().map(|b| b << 1).collect();
+        packet.push(0xe0);
+        packet.extend(b"N0CALL".iter().map(|b| b << 1));
+        packet.extend([0xe1, 0x03, 0xf0]);
+        packet.extend(b"bell202 audio interoperability");
+        packet
+    }
+
+    fn kiss(packet: &[u8]) -> Vec<u8> {
+        kiss_on_port(packet, 0)
+    }
+
+    fn kiss_on_port(packet: &[u8], port: u8) -> Vec<u8> {
+        let mut bytes = vec![0xc0];
+        for b in std::iter::once(port << 4).chain(packet.iter().copied()) {
+            match b {
+                0xc0 => bytes.extend([0xdb, 0xdc]),
+                0xdb => bytes.extend([0xdb, 0xdd]),
+                _ => bytes.push(b),
+            }
+        }
+        bytes.push(0xc0);
+        bytes
+    }
+
+    fn modulate(bytes: Vec<u8>, rate: u32) -> Result<Vec<Float>> {
+        modulate_ports(bytes, rate, 1)
+    }
+
+    fn modulate_ports(bytes: Vec<u8>, rate: u32, ports: u16) -> Result<Vec<Float>> {
+        let ports: Vec<_> = (0..16)
+            .filter(|port| ports & (1 << port) != 0)
+            .map(|port| (port, Modem::default()))
+            .collect();
+        modulate_with(bytes, rate, &ports, audio_backend)
+    }
+
+    fn modulate_with<T: rustradio::Sample>(
+        bytes: Vec<u8>,
+        rate: u32,
+        ports: &[(u8, Modem)],
+        build: impl Fn(ModemKind) -> &'static Backend<T>,
+    ) -> Result<Vec<T>> {
+        let mut g = MTGraph::new();
+        let (source, input) = VectorSource::new(bytes)?;
+        g.add(source);
+        let packets = tx::packets(&mut g, input);
+        let samples = tx::serialize(&mut g, packets, ports, rate as usize, build)?;
+        let sink = VectorSink::new(samples, 1_000_000);
+        let hook = sink.hook();
+        g.add(sink);
+        g.run()?;
+        let mut samples = hook.data().samples().to_vec();
+        // Flush the receiver's FIR and FFT windows after the final HDLC flag.
+        samples.resize(samples.len() + rate as usize / 2, T::default());
+        Ok(samples)
+    }
+
+    fn demodulate(audio: Vec<Float>, rate: u32) -> Result<Vec<u8>> {
+        demodulate_ports(audio, rate, &[(0, Modem::default())], false)
+    }
+
+    fn demodulate_ports(
+        audio: Vec<Float>,
+        rate: u32,
+        ports: &[(u8, Modem)],
+        busy: bool,
+    ) -> Result<Vec<u8>> {
+        let mut g = MTGraph::new();
+        let busy = if busy {
+            let (source, stream) = VectorSource::new(vec![1u8])?;
+            g.add(source);
+            Some(stream)
+        } else {
+            None
+        };
+        let (source, input) = VectorSource::new(audio)?;
+        g.add(source);
+        let bytes = receive(&mut g, input, rate as usize, busy, ports, audio_backend)?;
+        let sink = VectorSink::new(bytes, 10000);
+        let hook = sink.hook();
+        g.add(sink);
+        g.run()?;
+        let result = hook.data().samples().to_vec();
+        Ok(result)
+    }
+
+    fn mixed_ports() -> [(u8, Modem); 2] {
+        [(0, Modem::default()), (1, Modem::g3ruh())]
+    }
+
+    #[test]
+    fn mixed_audio_bursts_are_serialized_and_decoded_on_their_ports() -> Result<()> {
+        let ports = mixed_ports();
+        let rate = 48000;
+        let bell = kiss_on_port(&packet(), 0);
+        let g3ruh = kiss_on_port(&packet(), 1);
+        let first = modulate_with(bell.clone(), rate, &ports, audio_backend)?;
+        let second = modulate_with(g3ruh.clone(), rate, &ports, audio_backend)?;
+        let both = modulate_with(
+            [bell.clone(), g3ruh.clone()].concat(),
+            rate,
+            &ports,
+            audio_backend,
+        )?;
+        assert_eq!(
+            both,
+            [&first[..first.len() - rate as usize / 2], &second].concat()
+        );
+        assert_eq!(demodulate_ports(second, rate, &ports, false)?, g3ruh);
+        let bytes = demodulate_ports(both, rate, &ports, false)?;
+        assert!(
+            bytes == [bell.clone(), g3ruh.clone()].concat() || bytes == [g3ruh, bell].concat(),
+            "{bytes:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn g3ruh_iq_round_trip() -> Result<()> {
+        let ports = mixed_ports();
+        let rate = 300000;
+        let expected = kiss_on_port(&packet(), 1);
+        let samples = modulate_with(expected.clone(), rate, &ports, iq_backend)?;
+        let mut g = MTGraph::new();
+        let input = blockchain![g, prev, VectorSource::new(samples)?];
+        let bytes = receive(&mut g, input, rate as usize, None, &ports, iq_backend)?;
+        let sink = VectorSink::new(bytes, 10000);
+        let hook = sink.hook();
+        g.add(sink);
+        g.run()?;
+        assert_eq!(hook.data().samples(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_modem_round_trip() -> Result<()> {
+        let mut payload = packet();
+        payload.extend([0xc0, 0xdb]);
+        let bytes = kiss(&payload);
+        for rate in [8000, 44100, 48000] {
+            let audio = modulate(bytes.clone(), rate)?;
+            assert_eq!(demodulate(audio, rate)?, bytes, "sample rate {rate}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routes_logical_ports_and_preserves_device_busy() -> Result<()> {
+        let mut payload = packet();
+        payload.extend([0xc0, 0xdb]);
+        let rates = 48000;
+        let port_zero = kiss_on_port(&payload, 0);
+        let port_twelve = kiss_on_port(&payload, 12);
+        let outgoing = [kiss_on_port(&payload, 3), port_twelve.clone()].concat();
+        let audio = modulate_ports(outgoing, rates, 1 | (1 << 12))?;
+        assert_eq!(audio, modulate(port_zero.clone(), rates)?);
+
+        let output = demodulate_ports(
+            audio.clone(),
+            rates,
+            &[(0, Modem::default()), (12, Modem::default())],
+            false,
+        )?;
+        assert!(
+            output == [port_zero.clone(), port_twelve.clone()].concat()
+                || output == [port_twelve.clone(), port_zero].concat()
+        );
+
+        let output = demodulate_ports(audio, rates, &[(12, Modem::default())], true)?;
+        let busy = vec![0xc0, 0x06, 0x8e, 1, 0xc0];
+        assert!(
+            output == [busy.clone(), port_twelve.clone()].concat()
+                || output == [port_twelve, busy].concat()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn receives_packets_separated_by_silence() -> Result<()> {
+        let bytes = kiss(&packet());
+        let mut audio = vec![0.0; 24000];
+        let burst = modulate(bytes.clone(), 48000)?;
+        audio.extend_from_slice(&burst);
+        audio.extend_from_slice(&burst);
+        let expected = [bytes.as_slice(), bytes.as_slice()].concat();
+        assert_eq!(demodulate(audio, 48000)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires gen_packets and atest from Dire Wolf"]
+    fn direwolf_interoperability() -> Result<()> {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir()?;
+        let wav = dir.path().join("tx.wav");
+        let bytes = kiss(&packet());
+        let audio = modulate(bytes.clone(), 48000)?;
+        let pcm: Vec<_> = audio
+            .iter()
+            .flat_map(|v| ((v.clamp(-1.0, 1.0) * i16::MAX as Float) as i16).to_le_bytes())
+            .collect();
+        let len = pcm.len() as u32;
+        let mut header = b"RIFF".to_vec();
+        header.extend((36 + len).to_le_bytes());
+        header.extend(b"WAVEfmt ");
+        header.extend(16u32.to_le_bytes());
+        header.extend(1u16.to_le_bytes()); // PCM
+        header.extend(1u16.to_le_bytes()); // mono
+        header.extend(48000u32.to_le_bytes());
+        header.extend(96000u32.to_le_bytes()); // bytes per second
+        header.extend(2u16.to_le_bytes()); // block alignment
+        header.extend(16u16.to_le_bytes());
+        header.extend(b"data");
+        header.extend(len.to_le_bytes());
+        header.extend(pcm);
+        std::fs::write(&wav, header)?;
+        let decoded = Command::new("atest")
+            .args(["-B", "1200", "-L", "1", "-G", "1"])
+            .arg(&wav)
+            .output()?;
+        assert!(
+            decoded.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&decoded.stdout),
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&decoded.stdout).contains("bell202 audio interoperability")
+        );
+
+        let message = dir.path().join("packet.txt");
+        std::fs::write(&message, "N0CALL>APRS:bell202 audio interoperability")?;
+        let wav = dir.path().join("rx.wav");
+        assert!(
+            Command::new("gen_packets")
+                .args(["-r", "48000", "-o"])
+                .arg(&wav)
+                .arg(&message)
+                .status()?
+                .success()
+        );
+        let wav = std::fs::read(wav)?;
+        assert_eq!(&wav[..4], b"RIFF");
+        let mut pos = 12;
+        let mut audio = Vec::new();
+        while pos + 8 <= wav.len() {
+            let len = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into()?) as usize;
+            let chunk = &wav[pos + 8..pos + 8 + len];
+            match &wav[pos..pos + 4] {
+                b"fmt " => {
+                    assert_eq!(u16::from_le_bytes(chunk[..2].try_into()?), 1);
+                    assert_eq!(u16::from_le_bytes(chunk[2..4].try_into()?), 1);
+                    assert_eq!(u32::from_le_bytes(chunk[4..8].try_into()?), 48000);
+                    assert_eq!(u16::from_le_bytes(chunk[14..16].try_into()?), 16);
+                }
+                b"data" => audio.extend(
+                    chunk
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&s| i16::from_le_bytes(s) as Float / 32768.0),
+                ),
+                _ => {}
+            }
+            pos += 8 + len + len % 2;
+        }
+        audio.resize(audio.len() + 24000, 0.0);
+        assert_eq!(demodulate(audio, 48000)?, bytes);
+        Ok(())
+    }
+}

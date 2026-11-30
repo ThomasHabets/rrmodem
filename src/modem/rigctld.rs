@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 
+/// Owns a session’s rigctld connection and attempts to release PTT on drop.
 pub(super) struct Rigctld {
     stream: BufReader<TcpStream>,
     // Also true when key-on was sent but its acknowledgement was lost.

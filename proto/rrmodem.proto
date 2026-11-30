@@ -50,10 +50,16 @@ message KissPort {
   optional uint32 port = 1;
   oneof modem {
     Bell202 bell202 = 2;
+    G3ruh g3ruh = 3;
   }
 }
 
 message Bell202 {
+  optional float symbol_max_deviation = 1;
+  repeated float symbol_taps = 2;
+}
+
+message G3ruh {
   optional float symbol_max_deviation = 1;
   repeated float symbol_taps = 2;
 }

@@ -13,6 +13,7 @@ use super::KissIo;
 const QUEUE: usize = 64;
 const MAX_FRAME: usize = 10_000;
 const POLL: Duration = Duration::from_millis(20);
+/// An escaped KISS wire frame shared across client queues during broadcast.
 type Frame = Arc<[u8]>;
 
 /// Frame only the wire representation; escaping and command interpretation
@@ -46,6 +47,7 @@ fn is_busy(frame: &[u8]) -> bool {
     matches!(frame, [0xc0, 0x06, 0x8e, 0..=1, 0xc0])
 }
 
+/// Bounded transmit and receive queues for one KISS client.
 struct Queues {
     connected: bool,
     tx: VecDeque<Frame>,
@@ -55,6 +57,7 @@ struct Queues {
     pending_busy: Option<Frame>,
     warned: Option<Instant>,
 }
+/// Queue state shared by the accept loop and graph adapters for one session.
 #[derive(Default)]
 struct State {
     clients: BTreeMap<u64, Queues>,
@@ -150,6 +153,7 @@ impl Hub {
     }
 }
 
+/// Exposes queued client frames to the graph, retaining the offset across reads.
 struct HubReader {
     hub: Arc<Hub>,
     current: Option<(Frame, usize)>,
@@ -212,6 +216,7 @@ impl Read for HubReader {
         Ok(n)
     }
 }
+/// Reassembles graph output into complete wire frames for client broadcast.
 struct HubWriter {
     hub: Arc<Hub>,
     framer: Framer,
@@ -230,11 +235,12 @@ impl Write for HubWriter {
     }
 }
 
-/// Network state is owned by the accept loop; the graph sees only packet queues.
-/// Nonblocking writes retain a partial frame until it is completely delivered.
+/// Byte I/O shared by TCP and TTY clients.
 trait ClientStream: Read + Write {}
 impl<T: Read + Write> ClientStream for T {}
 
+/// The accept loop owns this connection and retains partial reads and writes
+/// across polls. The graph accesses packets through the hub queues.
 struct Client {
     id: u64,
     stream: Box<dyn ClientStream>,
