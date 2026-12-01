@@ -18,8 +18,8 @@ use rustradio::graph::{GraphBuild, GraphBuildExt, GraphRunner, GraphStats};
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::ReadStream;
 
+mod afsk;
 mod ax25;
-mod bell202;
 mod busy;
 mod g3ruh;
 mod tx;
@@ -148,7 +148,7 @@ struct Builders {
 impl ModemKind {
     fn builders(self) -> &'static Builders {
         match self {
-            Self::Bell202 => &bell202::BUILDERS,
+            Self::Bell202 => &afsk::BUILDERS,
             Self::G3ruh => &g3ruh::BUILDERS,
             #[cfg(test)]
             Self::Test => &tests::TEST_BUILDERS,
