@@ -1,8 +1,14 @@
 # rrmodem
 
-Bell 202 and G3RUH software modem with a KISS interface.
+Multi modulation software modem with a KISS interface.
 
 * <https://github.com/ThomasHabets/rrmodem>
+
+## Supported modulations
+
+* Bell103 (300bps)
+* Bell202 (1200bps)
+* G3RUH (9600bps)
 
 ## Dependencies
 

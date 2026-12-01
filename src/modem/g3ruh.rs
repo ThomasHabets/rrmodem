@@ -80,6 +80,7 @@ fn audio(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
     rate: usize,
+    _settings: &Modem,
 ) -> rustradio::Result<NCReadStream<Vec<Float>>> {
     let prev = symbols(g, bits, rate)?;
     let prev = blockchain![
@@ -101,6 +102,7 @@ fn iq(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
     rate: usize,
+    _settings: &Modem,
 ) -> rustradio::Result<NCReadStream<Vec<Complex>>> {
     let ratios = [(ModemKind::G3ruh.baud(), IF_RATE), (IF_RATE, rate)];
     let prev = symbols(g, bits, IF_RATE)?;

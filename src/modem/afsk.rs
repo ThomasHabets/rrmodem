@@ -1,4 +1,4 @@
-//! Bell 202 AFSK signal processing.
+//! Bell 202 and Bell 103 audio modulation, with their SDR signal paths.
 #[cfg(any(feature = "soapysdr", test))]
 use rustradio::Complex;
 use rustradio::Float;
@@ -17,15 +17,19 @@ use super::RX_RATE;
 use super::tx::IF_RATE;
 use super::tx::{collect, resample_symbols};
 use super::{Backend, Builders, Port, Received, ax25};
-use crate::config::{Modem, ModemKind};
+use crate::config::{Bell103Tones, Modem};
 
 const IQ_FM_DEVIATION: f64 = 5000.0;
 
 /// Recover the two AFSK tones and center the discriminator output around zero
 /// for the symbol slicer.
-fn prepare_rx(g: &mut MTGraph, prev: ReadStream<Float>) -> anyhow::Result<ReadStream<Float>> {
+fn prepare_rx(
+    g: &mut MTGraph,
+    prev: ReadStream<Float>,
+    center_freq: Float,
+    cutoff: Float,
+) -> anyhow::Result<ReadStream<Float>> {
     let rate = RX_RATE as Float;
-    let center_freq = 1700.0;
     let prev = blockchain![
         g,
         prev,
@@ -35,7 +39,7 @@ fn prepare_rx(g: &mut MTGraph, prev: ReadStream<Float>) -> anyhow::Result<ReadSt
             prev,
             &rustradio::fir::low_pass(
                 rate,
-                1100.0,
+                cutoff,
                 100.0,
                 &rustradio::window::WindowType::Hamming,
             )?
@@ -45,22 +49,31 @@ fn prepare_rx(g: &mut MTGraph, prev: ReadStream<Float>) -> anyhow::Result<ReadSt
     Ok(prev)
 }
 
-/// Generate the same 1200/2200 Hz AFSK waveform for direct audio and SDR FM.
+fn tones(settings: &Modem) -> Bell103Tones {
+    settings.tones().unwrap_or(Bell103Tones {
+        space: 1200.0,
+        mark: 2200.0,
+    })
+}
+
+/// Generate continuous-phase AFSK for audio or as input to Bell 202 SDR FM.
 fn bell_audio(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
     rate: usize,
+    settings: &Modem,
 ) -> Result<ReadStream<Float>> {
+    let tones = tones(settings);
     let bits = ax25::frame(g, bits);
     let prev = blockchain![g, prev, PduToStream::new(bits)?];
-    let prev = resample_symbols(g, prev, ModemKind::Bell202.baud(), rate)?;
+    let prev = resample_symbols(g, prev, settings.kind().baud(), rate)?;
     Ok(blockchain![
         g,
         prev,
-        Map::keep_tags(prev, "bits_to_frequency", |s| if s > 0 {
-            2200.0
+        Map::keep_tags(prev, "bits_to_frequency", move |s| if s > 0 {
+            tones.mark as Float
         } else {
-            1200.0
+            tones.space as Float
         })?,
         Vco::new(prev, 2.0 * std::f64::consts::PI / rate as f64)?,
         Map::keep_tags(prev, "ComplexToFloat", |s| s.re)?,
@@ -72,13 +85,14 @@ fn audio(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
     rate: usize,
+    settings: &Modem,
 ) -> Result<NCReadStream<Vec<Float>>> {
-    let samples = bell_audio(g, bits, rate)?;
+    let samples = bell_audio(g, bits, rate, settings)?;
     Ok(collect(
         g,
         samples,
         TAG_START,
-        &[(ModemKind::Bell202.baud(), rate)],
+        &[(settings.kind().baud(), rate)],
     ))
 }
 
@@ -87,9 +101,10 @@ fn iq(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
     rate: usize,
+    settings: &Modem,
 ) -> Result<NCReadStream<Vec<Complex>>> {
-    let ratios = [(ModemKind::Bell202.baud(), IF_RATE), (IF_RATE, rate)];
-    let prev = bell_audio(g, bits, IF_RATE)?;
+    let ratios = [(settings.kind().baud(), IF_RATE), (IF_RATE, rate)];
+    let prev = bell_audio(g, bits, IF_RATE, settings)?;
     let prev = blockchain![
         g,
         prev,
@@ -105,7 +120,7 @@ fn iq(
     Ok(collect(g, prev, TAG_START, &ratios))
 }
 
-pub(super) static BUILDERS: Builders = Builders {
+pub(super) static BELL202: Builders = Builders {
     audio: Backend {
         tx: audio,
         rx: receive_audio,
@@ -116,6 +131,69 @@ pub(super) static BUILDERS: Builders = Builders {
         rx: receive_iq,
     },
 };
+
+pub(super) static BELL103: Builders = Builders {
+    audio: Backend {
+        tx: audio,
+        rx: receive_audio,
+    },
+    #[cfg(any(feature = "soapysdr", test))]
+    iq: Backend {
+        tx: direct_fsk,
+        rx: receive_direct_fsk,
+    },
+};
+
+#[cfg(any(feature = "soapysdr", test))]
+fn direct_fsk(
+    g: &mut MTGraph,
+    packets: NCReadStream<Vec<u8>>,
+    rate: usize,
+    settings: &Modem,
+) -> Result<NCReadStream<Vec<Complex>>> {
+    let tones = tones(settings);
+    let mark = ((tones.mark - tones.space) / 2.0) as Float;
+    let baud = settings.kind().baud();
+    let packets = ax25::frame(g, packets);
+    let prev = blockchain![g, prev, PduToStream::new(packets)?];
+    let prev = resample_symbols(g, prev, baud, rate)?;
+    let prev = blockchain![
+        g,
+        prev,
+        Map::keep_tags(prev, "bits_to_rf_offset", move |bit| if bit > 0 {
+            mark
+        } else {
+            -mark
+        })?,
+        Vco::new(prev, 2.0 * std::f64::consts::PI / rate as f64)?,
+    ];
+    Ok(collect(g, prev, TAG_START, &[(baud, rate)]))
+}
+
+#[cfg(any(feature = "soapysdr", test))]
+fn receive_direct_fsk(
+    g: &mut MTGraph,
+    input: ReadStream<Complex>,
+    rate: usize,
+    ports: &[&Port],
+) -> anyhow::Result<Received> {
+    let prev = super::resample(g, input, rate)?;
+    let prev = blockchain![
+        g,
+        prev,
+        QuadratureDemod::new(prev, 1.0)?,
+        FftFilterFloat::new(
+            prev,
+            &rustradio::fir::low_pass(
+                RX_RATE as Float,
+                450.0,
+                100.0,
+                &rustradio::window::WindowType::Hamming,
+            )?
+        )?,
+    ];
+    decode(g, prev, ports)
+}
 
 fn receive_audio(
     g: &mut MTGraph,
@@ -144,16 +222,37 @@ fn receive_baseband(
     input: ReadStream<Float>,
     ports: &[&Port],
 ) -> anyhow::Result<Received> {
-    let symbols = prepare_rx(g, input)?;
+    let settings = &ports[0].1;
+    let tones = tones(settings);
+    let center = ((tones.space + tones.mark) / 2.0) as Float;
+    let cutoff = if settings.tones().is_some() {
+        450.0
+    } else {
+        1100.0
+    };
+    let symbols = prepare_rx(g, input, center, cutoff)?;
+    decode(g, symbols, ports)
+}
+
+fn decode(
+    g: &mut MTGraph,
+    mut symbols: ReadStream<Float>,
+    ports: &[&Port],
+) -> anyhow::Result<Received> {
+    let settings = &ports[0].1;
+    let tones = tones(settings);
+    if tones.mark < tones.space {
+        symbols = blockchain![g, prev, MultiplyConst::new(symbols, -1.0)?];
+    }
     ax25::receive(
         g,
         symbols,
         RX_RATE,
-        ModemKind::Bell202.baud(),
+        settings.kind().baud(),
         ports,
         |port| match &port.1 {
-            Modem::Bell202(timing) => timing,
-            _ => unreachable!("Bell 202 port group"),
+            Modem::Bell202(timing) | Modem::Bell103(timing, _) => timing,
+            _ => unreachable!("AFSK port group"),
         },
         |_, bits| Ok(bits),
     )

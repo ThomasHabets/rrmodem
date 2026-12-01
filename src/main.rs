@@ -3,6 +3,8 @@ mod modem;
 
 use clap::Parser;
 
+const DEFAULT_IQ_SAMPLE_RATE: u32 = 300_000;
+
 /// Startup arguments for loading the modem configuration.
 #[derive(Parser)]
 #[command(version, about = "Software-defined KISS modem")]

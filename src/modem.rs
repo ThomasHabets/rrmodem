@@ -1,14 +1,10 @@
 //! Shared modem graph, device, and KISS session management.
 use std::io::{Read, Write};
 
-use crate::config::{Audio, Config, Device, Endpoint, Modem, ModemKind, Rigctld};
 use anyhow::{Context, Result};
 use log::info;
-use rustradio::block::{Block, BlockEOF, BlockName, BlockRet};
-use rustradio::stream::{NCReadStream, NCWriteStream, Tag, TagValue};
-
-pub(crate) use busy::validate_busy_threshold;
 use rustradio::Float;
+use rustradio::block::{Block, BlockEOF, BlockName, BlockRet};
 use rustradio::blockchain;
 use rustradio::blocks::{
     AudioSink, AudioSource, FftFilter, KissEncode, PduToStream, RationalResampler, ReaderSource,
@@ -17,6 +13,12 @@ use rustradio::blocks::{
 use rustradio::graph::{GraphBuild, GraphBuildExt, GraphRunner, GraphStats};
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::ReadStream;
+use rustradio::stream::{NCReadStream, NCWriteStream, Tag, TagValue};
+
+#[cfg(any(feature = "soapysdr", test))]
+use crate::DEFAULT_IQ_SAMPLE_RATE;
+use crate::config::{Audio, Config, Device, Endpoint, Modem, ModemKind, Rigctld};
+pub(crate) use busy::validate_busy_threshold;
 
 mod afsk;
 mod ax25;
@@ -38,7 +40,6 @@ const RX_RATE: usize = 50000;
 const DEFAULT_PTT_LEAD: std::time::Duration = std::time::Duration::from_millis(100);
 const DEFAULT_PTT_TAIL: std::time::Duration = std::time::Duration::from_millis(100);
 const DEFAULT_AUDIO_RATE: u32 = 48000;
-pub(crate) const DEFAULT_IQ_SAMPLE_RATE: u32 = 300_000;
 
 // Get a master and slave for a TTY-backed KISS session.
 #[cfg(feature = "nix")]
@@ -127,10 +128,15 @@ type Port = (u8, Modem);
 /// KISS port and decoded packet streams used for KISS output.
 type Received = Vec<(u8, NCReadStream<Vec<u8>>)>;
 /// Build a persistent branch from raw KISS payloads to device-rate waveform PDUs.
-type TxBuilder<T> =
-    fn(&mut MTGraph, NCReadStream<Vec<u8>>, usize) -> rustradio::Result<NCReadStream<Vec<T>>>;
+type TxBuilder<T> = fn(
+    &mut MTGraph,
+    NCReadStream<Vec<u8>>,
+    usize, // rate
+    &Modem,
+) -> rustradio::Result<NCReadStream<Vec<T>>>;
 /// Build receive paths for a group of ports that share one modulation.
-type RxBuilder<T> = fn(&mut MTGraph, ReadStream<T>, usize, &[&Port]) -> Result<Received>;
+type RxBuilder<T> =
+    fn(&mut MTGraph, ReadStream<T>, usize /* rate */, &[&Port]) -> Result<Received>;
 
 /// Graph builders for one device sample type.
 struct Backend<T> {
@@ -148,7 +154,8 @@ struct Builders {
 impl ModemKind {
     fn builders(self) -> &'static Builders {
         match self {
-            Self::Bell202 => &afsk::BUILDERS,
+            Self::Bell202 => &afsk::BELL202,
+            Self::Bell103 => &afsk::BELL103,
             Self::G3ruh => &g3ruh::BUILDERS,
             #[cfg(test)]
             Self::Test => &tests::TEST_BUILDERS,
@@ -169,7 +176,10 @@ fn port_groups(ports: &[Port]) -> Vec<(ModemKind, Vec<&Port>)> {
     let mut groups: Vec<(ModemKind, Vec<&Port>)> = Vec::new();
     for port in ports {
         let kind = port.1.kind();
-        if let Some((_, group)) = groups.iter_mut().find(|(existing, _)| *existing == kind) {
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(existing, group)| *existing == kind && group[0].1.tones() == port.1.tones())
+        {
             group.push(port);
         } else {
             groups.push((kind, vec![port]));
@@ -526,7 +536,7 @@ mod tests {
 
     pub(super) static TEST_BUILDERS: Builders = Builders {
         audio: Backend {
-            tx: |g, prev, _| {
+            tx: |g, prev, _, _| {
                 Ok(blockchain![
                     g,
                     prev,
@@ -551,7 +561,7 @@ mod tests {
             },
         },
         iq: Backend {
-            tx: |_, _, _| unreachable!("test codec uses audio"),
+            tx: |_, _, _, _| unreachable!("test codec uses audio"),
             rx: |_, _, _, _| unreachable!("test codec uses audio"),
         },
     };
@@ -684,35 +694,105 @@ mod tests {
 
     #[test]
     fn mixed_audio_bursts_are_serialized_and_decoded_on_their_ports() -> Result<()> {
-        let ports = mixed_ports();
+        let ports = [
+            (0, Modem::default()),
+            (1, Modem::g3ruh()),
+            (2, bell103(1070.0, 1270.0)),
+        ];
         let rate = 48000;
-        let bell = kiss_on_port(&packet(), 0);
-        let g3ruh = kiss_on_port(&packet(), 1);
-        let first = modulate_with(bell.clone(), rate, &ports, audio_backend)?;
-        let second = modulate_with(g3ruh.clone(), rate, &ports, audio_backend)?;
-        let both = modulate_with(
-            [bell.clone(), g3ruh.clone()].concat(),
-            rate,
-            &ports,
-            audio_backend,
-        )?;
-        assert_eq!(
-            both,
-            [&first[..first.len() - rate as usize / 2], &second].concat()
-        );
-        assert_eq!(demodulate_ports(second, rate, &ports, false)?, g3ruh);
+        let frames = [0, 1, 2].map(|port| kiss_on_port(&packet(), port));
+        let both = modulate_with(frames.concat(), rate, &ports, audio_backend)?;
+        let mut expected_samples = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let mut samples = modulate_with(frame.clone(), rate, &ports, audio_backend)?;
+            if index + 1 != frames.len() {
+                samples.truncate(samples.len() - rate as usize / 2);
+            }
+            expected_samples.extend(samples);
+        }
+        assert_eq!(both, expected_samples);
         let bytes = demodulate_ports(both, rate, &ports, false)?;
-        assert!(
-            bytes == [bell.clone(), g3ruh.clone()].concat() || bytes == [g3ruh, bell].concat(),
-            "{bytes:?}"
+        let mut decoded: Vec<_> = bytes
+            .split(|&byte| byte == 0xc0)
+            .filter(|frame| !frame.is_empty())
+            .collect();
+        decoded.sort_unstable();
+        assert_eq!(
+            decoded,
+            frames.each_ref().map(|frame| &frame[1..frame.len() - 1])
         );
         Ok(())
+    }
+
+    fn bell103(space: f64, mark: f64) -> Modem {
+        Modem::Bell103(
+            crate::config::SymbolTiming::default(),
+            crate::config::Bell103Tones { space, mark },
+        )
+    }
+
+    #[test]
+    fn bell103_audio_round_trip() -> Result<()> {
+        let expected = kiss_on_port(&packet(), 2);
+        for (rate, space, mark) in [(8000, 1070.0, 1270.0), (48000, 1450.0, 1150.0)] {
+            let ports = [(2, bell103(space, mark))];
+            let samples = modulate_with(expected.clone(), rate, &ports, audio_backend)?;
+            assert_eq!(demodulate_ports(samples, rate, &ports, false)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bell103_direct_fsk_round_trip() -> Result<()> {
+        let rate = DEFAULT_IQ_SAMPLE_RATE;
+        let expected = kiss_on_port(&packet(), 2);
+        for (space, mark) in [(1070.0_f64, 1270.0_f64), (1450.0, 1150.0)] {
+            let ports = [(2, bell103(space, mark))];
+            let samples = modulate_with(expected.clone(), rate, &ports, iq_backend)?;
+            let offset = (mark - space).abs() / 2.0;
+            let mut seen = [false; 2];
+            for pair in samples[..samples.len() - rate as usize / 2]
+                .windows(2)
+                .skip(1)
+            {
+                let hz = f64::from((pair[1] * pair[0].conj()).arg()) * f64::from(rate)
+                    / std::f64::consts::TAU;
+                assert!((hz.abs() - offset).abs() < 1.0, "{hz}");
+                seen[usize::from(hz > 0.0)] = true;
+            }
+            assert_eq!(seen, [true, true]);
+            let mut g = MTGraph::new();
+            let input = blockchain![g, prev, VectorSource::new(samples)?];
+            let bytes = receive(&mut g, input, rate as usize, None, &ports, iq_backend)?;
+            let sink = VectorSink::new(bytes, 10000);
+            let hook = sink.hook();
+            g.add(sink);
+            g.run()?;
+            assert_eq!(hook.data().samples(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bell103_groups_by_ordered_tones() {
+        let ports = [
+            (1, bell103(1070.0, 1270.0)),
+            (2, bell103(1270.0, 1070.0)),
+            (3, bell103(1070.0, 1270.0)),
+        ];
+        let groups = port_groups(&ports);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0].1.iter().map(|port| port.0).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(groups[1].1[0].0, 2);
     }
 
     #[test]
     fn g3ruh_iq_round_trip() -> Result<()> {
         let ports = mixed_ports();
-        let rate = 300_000;
+        let rate = DEFAULT_IQ_SAMPLE_RATE;
         let expected = kiss_on_port(&packet(), 1);
         let samples = modulate_with(expected.clone(), rate, &ports, iq_backend)?;
         let mut g = MTGraph::new();

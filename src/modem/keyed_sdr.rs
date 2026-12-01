@@ -8,6 +8,7 @@ use rustradio::{Complex, Error, Result};
 use soapysdr::{Device, Direction, ErrorCode, TxStream};
 
 use super::{busy::Transmit, rigctld::Rigctld, tx::BURST_LENGTH};
+use crate::DEFAULT_IQ_SAMPLE_RATE;
 use crate::config::{Rigctld as RigConfig, Sdr};
 
 const IO_TIMEOUT_US: i64 = 10_000;
@@ -61,11 +62,7 @@ impl Sink<Radio> {
         device.set_sample_rate(
             direction,
             0,
-            f64::from(
-                config
-                    .sample_rate_hz
-                    .unwrap_or(crate::modem::DEFAULT_IQ_SAMPLE_RATE),
-            ),
+            f64::from(config.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE)),
         )?;
         let gain = device.gain_range(direction, 0)?;
         device.set_gain(

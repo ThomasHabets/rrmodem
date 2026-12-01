@@ -1,6 +1,9 @@
+use std::path::Path;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use prost_reflect::{DescriptorPool, DynamicMessage};
-use std::path::Path;
+
+use crate::DEFAULT_IQ_SAMPLE_RATE;
 
 mod proto {
     include!(concat!(env!("OUT_DIR"), "/rrmodem.rs"));
@@ -24,9 +27,17 @@ pub(crate) struct Config {
 /// Per-port modem settings, selected by the config’s modem variant.
 pub(crate) enum Modem {
     Bell202(SymbolTiming),
+    Bell103(SymbolTiming, Bell103Tones),
     G3ruh(SymbolTiming),
     #[cfg(test)]
     Test,
+}
+
+/// Ordered space and mark frequencies for a Bell 103 port.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Bell103Tones {
+    pub space: f64,
+    pub mark: f64,
 }
 
 /// Clock recovery settings used independently by each AX.25 receive port.
@@ -35,12 +46,18 @@ pub(crate) struct SymbolTiming {
     pub symbol_taps: Vec<f32>,
 }
 
-impl Default for Modem {
+impl Default for SymbolTiming {
     fn default() -> Self {
-        Self::Bell202(SymbolTiming {
+        Self {
             symbol_max_deviation: 0.5,
             symbol_taps: vec![0.5, 0.5],
-        })
+        }
+    }
+}
+
+impl Default for Modem {
+    fn default() -> Self {
+        Self::Bell202(SymbolTiming::default())
     }
 }
 
@@ -52,9 +69,17 @@ impl Modem {
         })
     }
 
+    pub fn tones(&self) -> Option<Bell103Tones> {
+        match self {
+            Self::Bell103(_, tones) => Some(*tones),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> ModemKind {
         match self {
             Self::Bell202(_) => ModemKind::Bell202,
+            Self::Bell103(..) => ModemKind::Bell103,
             Self::G3ruh(_) => ModemKind::G3ruh,
             #[cfg(test)]
             Self::Test => ModemKind::Test,
@@ -63,7 +88,7 @@ impl Modem {
 
     fn timing_mut(&mut self) -> &mut SymbolTiming {
         match self {
-            Self::Bell202(timing) | Self::G3ruh(timing) => timing,
+            Self::Bell202(timing) | Self::Bell103(timing, _) | Self::G3ruh(timing) => timing,
             #[cfg(test)]
             Self::Test => unreachable!("test modem has no wire config"),
         }
@@ -74,6 +99,7 @@ impl Modem {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModemKind {
     Bell202,
+    Bell103,
     G3ruh,
     #[cfg(test)]
     Test,
@@ -83,6 +109,7 @@ impl ModemKind {
     pub fn baud(self) -> usize {
         match self {
             Self::Bell202 => 1200,
+            Self::Bell103 => 300,
             Self::G3ruh => 9600,
             #[cfg(test)]
             Self::Test => unreachable!("test modem has no symbol clock"),
@@ -133,9 +160,7 @@ fn parse(text: &str) -> Result<Config> {
                 "device.sdr.frequency_hz must be positive and finite"
             );
             ensure!(
-                sdr.sample_rate_hz
-                    .unwrap_or(crate::modem::DEFAULT_IQ_SAMPLE_RATE)
-                    > 40_000,
+                sdr.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE) > 40_000,
                 "device.sdr.sample_rate_hz must exceed 40000"
             );
             ensure!(
@@ -202,6 +227,40 @@ fn parse(text: &str) -> Result<Config> {
                 settings.symbol_max_deviation,
                 settings.symbol_taps,
             ),
+            WireModem::Bell103(settings) => {
+                let tones = Bell103Tones {
+                    space: settings.space_hz.unwrap_or(1070.0),
+                    mark: settings.mark_hz.unwrap_or(1270.0),
+                };
+                ensure!(
+                    tones.space.is_finite()
+                        && tones.mark.is_finite()
+                        && tones.space > 0.0
+                        && tones.mark > 0.0
+                        && tones.space != tones.mark,
+                    "KISS port {port}: Bell 103 tones must be finite, positive, and distinct"
+                );
+                match &device {
+                    Device::Audio(audio) => ensure!(
+                        tones.space.max(tones.mark)
+                            < f64::from(audio.sample_rate_hz.unwrap_or(48000)) / 2.0,
+                        "KISS port {port}: Bell 103 tones must be below audio Nyquist"
+                    ),
+                    Device::Sdr(sdr) => ensure!(
+                        (tones.mark - tones.space).abs() / 2.0 + 450.0
+                            < (f64::from(sdr.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE))
+                                / 2.0)
+                                .min(20_000.0),
+                        "KISS port {port}: Bell 103 tone spacing exceeds the SDR receive bandwidth"
+                    ),
+                }
+                let timing = SymbolTiming::default();
+                (
+                    Modem::Bell103(timing, tones),
+                    settings.symbol_max_deviation,
+                    settings.symbol_taps,
+                )
+            }
             WireModem::G3ruh(settings) => (
                 Modem::g3ruh(),
                 settings.symbol_max_deviation,
@@ -352,10 +411,36 @@ mod tests {
     }
 
     #[test]
+    fn validates_bell103_tones() -> Result<()> {
+        let config = |settings| {
+            parse(&format!(
+                "device {{ audio {{ sample_rate_hz: 8000 }} }} kiss {{ tcp_listen: \"127.0.0.1:7878\" }} kiss_ports {{ port: 2 bell103 {{ {settings} }} }}"
+            ))
+        };
+        for (settings, space, mark) in [
+            ("", 1070.0, 1270.0),
+            ("space_hz: 1100", 1100.0, 1270.0),
+            ("space_hz: 1450 mark_hz: 1150", 1450.0, 1150.0),
+        ] {
+            let tones = config(settings)?.ports[0].1.tones().unwrap();
+            assert_eq!((tones.space, tones.mark), (space, mark));
+        }
+        for settings in [
+            "mark_hz: 1070",
+            "mark_hz: inf",
+            "space_hz: -1",
+            "mark_hz: 4000",
+        ] {
+            assert!(config(settings).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn validates_mixed_modems_and_g3ruh_audio_rate() -> Result<()> {
         let text = include_str!("../example-configs/mixed.conf");
         let config = parse(text)?;
-        assert_eq!(config.ports.len(), 2);
+        assert_eq!(config.ports.len(), 3);
         assert!(config.ports[0].1.kind() == ModemKind::Bell202);
         let Modem::G3ruh(g3ruh) = &config.ports[1].1 else {
             panic!("expected G3RUH")

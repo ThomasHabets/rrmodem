@@ -43,11 +43,11 @@ pub(super) fn serialize<T: Sample>(
     let mut branches = Vec::new();
     let mut routes = [None; 16];
     for (kind, group) in port_groups(ports) {
-        for (port, _) in group {
+        for (port, _) in &group {
             routes[usize::from(*port)] = Some(branches.len());
         }
         let (packets, reader) = new_nocopy_stream();
-        let samples = (backend(kind).tx)(g, reader, rate)?;
+        let samples = (backend(kind).tx)(g, reader, rate, &group[0].1)?;
         branches.push(Branch { packets, samples });
     }
     let (output, reader) = new_stream()?;

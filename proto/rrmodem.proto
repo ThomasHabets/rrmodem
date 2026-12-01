@@ -120,6 +120,7 @@ message KissPort {
   oneof modem {
     Bell202 bell202 = 2;
     G3ruh g3ruh = 3;
+    Bell103 bell103 = 4;
   }
 }
 
@@ -136,4 +137,12 @@ message Bell202 {
 message G3ruh {
   optional float symbol_max_deviation = 1;
   repeated float symbol_taps = 2;
+}
+
+// 300 baud AX.25 with audio AFSK or direct SDR FSK.
+message Bell103 {
+  optional float symbol_max_deviation = 1;
+  repeated float symbol_taps = 2;
+  optional double space_hz = 3;
+  optional double mark_hz = 4;
 }
