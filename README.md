@@ -30,7 +30,7 @@ file](proto/rrmodem.proto).
 ### APRS client
 
 ```sh
-cargo run --example aprs-send \
+cargo run --example aprs-cli \
     -s <your callsign> \
     --kiss-address <host:port of rrmodem>
 aprs> m0qqq-4 hello qqq!

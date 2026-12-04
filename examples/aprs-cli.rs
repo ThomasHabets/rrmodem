@@ -188,7 +188,7 @@ mod tests {
     use std::net::TcpListener;
     use std::time::Duration;
 
-    const ARGS: [&str; 3] = ["aprs-send", "--from", "m0abc-7"];
+    const ARGS: [&str; 3] = ["aprs-cli", "--from", "m0abc-7"];
     const LINE: &str = "m0xyz-9   Hello world";
 
     #[test]
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_input() -> Result<()> {
-        assert!(Opt::try_parse_from(["aprs-send", "--from", "M0ABC-16"]).is_err());
+        assert!(Opt::try_parse_from(["aprs-cli", "--from", "M0ABC-16"]).is_err());
         assert!(Opt::try_parse_from(ARGS.into_iter().chain(["--port", "16"])).is_err());
 
         let args = Opt::try_parse_from(ARGS)?;
