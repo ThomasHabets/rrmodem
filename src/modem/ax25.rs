@@ -4,7 +4,9 @@
 //! bell103, as used with amateur packet radio.
 use rustradio::Float;
 use rustradio::blockchain;
-use rustradio::blocks::*;
+use rustradio::blocks::{
+    BinarySlicer, FcsAdder, HdlcDeframer, HdlcFramer, NrziDecode, SymbolSync, Tee,
+};
 use rustradio::graph::GraphBuildExt;
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::{NCReadStream, ReadStream};

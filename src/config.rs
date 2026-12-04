@@ -133,7 +133,9 @@ fn parse(text: &str) -> Result<Config> {
                 "device.sdr.frequency_hz must be positive and finite"
             );
             ensure!(
-                sdr.sample_rate_hz.unwrap_or(300000) > 40000,
+                sdr.sample_rate_hz
+                    .unwrap_or(crate::modem::DEFAULT_IQ_SAMPLE_RATE)
+                    > 40_000,
                 "device.sdr.sample_rate_hz must exceed 40000"
             );
             ensure!(

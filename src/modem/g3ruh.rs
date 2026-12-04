@@ -3,7 +3,10 @@
 use rustradio::Complex;
 use rustradio::Float;
 use rustradio::blockchain;
-use rustradio::blocks::*;
+use rustradio::blocks::{
+    Descrambler, FftFilter, FftFilterFloat, Map, MultiplyConst, PduToStream, QuadratureDemod,
+    RationalResampler, Scrambler, Vco,
+};
 use rustradio::mtgraph::MTGraph;
 use rustradio::pdu_to_stream::TAG_START;
 use rustradio::stream::{NCReadStream, ReadStream};

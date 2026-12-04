@@ -4,7 +4,10 @@ use rustradio::Complex;
 use rustradio::Float;
 use rustradio::Result;
 use rustradio::blockchain;
-use rustradio::blocks::*;
+use rustradio::blocks::{
+    FftFilterFloat, Hilbert, Map, MultiplyConst, PduToStream, QuadratureDemod, RationalResampler,
+    Vco, add_const,
+};
 use rustradio::mtgraph::MTGraph;
 use rustradio::pdu_to_stream::TAG_START;
 use rustradio::stream::{NCReadStream, ReadStream};

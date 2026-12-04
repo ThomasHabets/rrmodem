@@ -32,7 +32,7 @@ impl Transmit {
     }
 }
 
-/// Track tagged I/Q bursts when the ordinary SoapySDR sink is used without
+/// Track tagged I/Q bursts when the ordinary `SoapySDR` sink is used without
 /// rigctld. The sink consumes this stream in order, so KISS busy follows TX.
 #[cfg(feature = "soapysdr")]
 pub(super) fn track_transmit<T: Sample>(

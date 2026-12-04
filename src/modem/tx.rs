@@ -1,6 +1,6 @@
 use rustradio::block::{Block, BlockEOF, BlockName, BlockRet};
 use rustradio::blockchain;
-use rustradio::blocks::*;
+use rustradio::blocks::{KissDecode, KissFrame, NCMap, NrziEncode, PduToStream, RationalResampler};
 use rustradio::graph::GraphBuildExt;
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::{
@@ -82,7 +82,7 @@ struct Serialize<T: Sample> {
 }
 
 impl<T: Sample> BlockName for Serialize<T> {
-    fn block_name(&self) -> &str {
+    fn block_name(&self) -> &'static str {
         "SerializeModemBursts"
     }
 }
@@ -170,7 +170,7 @@ struct Collect<T: Sample> {
 }
 
 impl<T: Sample> BlockName for Collect<T> {
-    fn block_name(&self) -> &str {
+    fn block_name(&self) -> &'static str {
         "CollectModemBurst"
     }
 }

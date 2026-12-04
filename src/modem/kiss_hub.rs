@@ -377,7 +377,10 @@ pub(super) fn serve(
                 hub = Some(shared);
             }
             loop {
-                if graph.as_ref().is_some_and(|g| g.is_finished()) {
+                if graph
+                    .as_ref()
+                    .is_some_and(std::thread::ScopedJoinHandle::is_finished)
+                {
                     let result = graph.take().unwrap().join();
                     hub.take().unwrap().close();
                     clients.clear();

@@ -10,7 +10,10 @@ use rustradio::stream::{NCReadStream, NCWriteStream, Tag, TagValue};
 pub(crate) use busy::validate_busy_threshold;
 use rustradio::Float;
 use rustradio::blockchain;
-use rustradio::blocks::*;
+use rustradio::blocks::{
+    AudioSink, AudioSource, FftFilter, KissEncode, PduToStream, RationalResampler, ReaderSource,
+    SoapySdrSink, SoapySdrSource, Tee, WriterSink,
+};
 use rustradio::graph::{GraphBuild, GraphBuildExt, GraphRunner, GraphStats};
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::ReadStream;
@@ -35,7 +38,7 @@ const RX_RATE: usize = 50000;
 const DEFAULT_PTT_LEAD: std::time::Duration = std::time::Duration::from_millis(100);
 const DEFAULT_PTT_TAIL: std::time::Duration = std::time::Duration::from_millis(100);
 const DEFAULT_AUDIO_RATE: u32 = 48000;
-const DEFAULT_IQ_SAMPLE_RATE: u32 = 300_000;
+pub(crate) const DEFAULT_IQ_SAMPLE_RATE: u32 = 300_000;
 
 // Get a master and slave for a TTY-backed KISS session.
 #[cfg(feature = "nix")]
@@ -218,7 +221,7 @@ struct ReceivePackets {
 }
 
 impl BlockName for ReceivePackets {
-    fn block_name(&self) -> &str {
+    fn block_name(&self) -> &'static str {
         "ReceivePackets"
     }
 }
@@ -275,12 +278,10 @@ fn connect_audio(
         let callback_transmit = transmit.clone();
         let lead = rig_config
             .and_then(|rig| rig.ptt_delay_ms)
-            .map(std::time::Duration::from_millis)
-            .unwrap_or(DEFAULT_PTT_LEAD);
+            .map_or(DEFAULT_PTT_LEAD, std::time::Duration::from_millis);
         let tail = rig_config
             .and_then(|rig| rig.ptt_tail_ms)
-            .map(std::time::Duration::from_millis)
-            .unwrap_or(DEFAULT_PTT_TAIL);
+            .map_or(DEFAULT_PTT_TAIL, std::time::Duration::from_millis);
         sink = sink.transmit_control(move |on| {
             // Assert before key-on and its lead delay. Release only after
             // playback, the tail delay, and successful key-off have completed.
@@ -521,6 +522,7 @@ fn run_session(config: &Config, io: KissIo, g: &mut MTGraph) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustradio::blocks::{NCMap, VectorSink, VectorSource};
 
     pub(super) static TEST_BUILDERS: Builders = Builders {
         audio: Backend {
@@ -710,7 +712,7 @@ mod tests {
     #[test]
     fn g3ruh_iq_round_trip() -> Result<()> {
         let ports = mixed_ports();
-        let rate = 300000;
+        let rate = 300_000;
         let expected = kiss_on_port(&packet(), 1);
         let samples = modulate_with(expected.clone(), rate, &ports, iq_backend)?;
         let mut g = MTGraph::new();

@@ -31,7 +31,7 @@ trait BurstIo: Send {
     fn write(&mut self, samples: &[Complex], end: bool) -> Result<usize>;
     fn completed(&mut self) -> Result<bool>;
 }
-/// Owns the live SoapySDR stream and the rigctld connection that keys it.
+/// Owns the live `SoapySDR` stream and the rigctld connection that keys it.
 pub(super) struct Radio {
     stream: TxStream<Complex>,
     rig: Rigctld,
@@ -118,7 +118,7 @@ impl BurstIo for Radio {
 }
 
 impl<I> BlockName for Sink<I> {
-    fn block_name(&self) -> &str {
+    fn block_name(&self) -> &'static str {
         "RigctldSoapySdrSink"
     }
 }
