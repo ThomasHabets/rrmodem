@@ -49,7 +49,7 @@ fn frame(port: u8, from: impl Into<Callsign>, line: &str) -> Result<Box<[u8]>> {
 }
 
 fn connect(addr: impl std::net::ToSocketAddrs + std::fmt::Display) -> Result<TcpStream> {
-    TcpStream::connect(&addr).with_context(|| format!("connecting to KISS listener {}", addr))
+    TcpStream::connect(&addr).with_context(|| format!("connecting to KISS listener {addr}"))
 }
 
 /// Read KISS frames across TCP chunk boundaries and resynchronize at FEND.
@@ -74,7 +74,7 @@ fn receive(
             if byte == 0xc0 {
                 if in_frame && !frame.is_empty() {
                     match rax25::unescape(&frame) {
-                        Ok(data) if !data.is_empty() && data[0] & 0xf == 0 => {
+                        Ok(data) if !data.is_empty() && data[0].trailing_zeros() >= 4 => {
                             let port = data[0] >> 4;
                             match pdn_aprs::Packet::decode_ax25(
                                 &data[1..],
@@ -83,10 +83,10 @@ fn receive(
                             ) {
                                 Ok(packet) => {
                                     if multiline {
-                                        print(format!("RX port {port}: {packet:#?}"))
+                                        print(format!("RX port {port}: {packet:#?}"));
                                     } else {
                                         println!("{:?}", &data[1..]);
-                                        print(format!("RX port {port}: {packet:?}"))
+                                        print(format!("RX port {port}: {packet:?}"));
                                     }
                                 }
                                 Err(error) => print(format!(

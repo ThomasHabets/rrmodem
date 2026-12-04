@@ -61,7 +61,11 @@ impl Sink<Radio> {
         device.set_sample_rate(
             direction,
             0,
-            f64::from(config.sample_rate_hz.unwrap_or(300000)),
+            f64::from(
+                config
+                    .sample_rate_hz
+                    .unwrap_or(crate::modem::DEFAULT_IQ_SAMPLE_RATE),
+            ),
         )?;
         let gain = device.gain_range(direction, 0)?;
         device.set_gain(
