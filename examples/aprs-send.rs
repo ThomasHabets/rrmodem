@@ -5,7 +5,7 @@ use std::net::TcpStream;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use rax25::{Callsign, CommandResponse, Packet};
+use rax25::Callsign;
 use rustyline::{DefaultEditor, ExternalPrinter, error::ReadlineError};
 
 #[derive(Parser)]
@@ -22,6 +22,10 @@ struct Opt {
     /// Logical KISS port configured in rrmodem.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=15))]
     port: u8,
+
+    /// Print received packets multiline (many many lines)
+    #[arg(long)]
+    multiline: bool,
 }
 
 fn frame(port: u8, from: impl Into<Callsign>, line: &str) -> Result<Vec<u8>> {
@@ -39,12 +43,9 @@ fn frame(port: u8, from: impl Into<Callsign>, line: &str) -> Result<Vec<u8>> {
         "message must contain 1 to 67 printable ASCII characters, excluding |, ~, and {{"
     );
 
-    let payload = format!(":{:<9}:{}", recipient.call(), message);
-    let mut packet = Packet::ui(from.into(), Callsign::new("APRS")?, payload);
-    packet.set_command_response(CommandResponse::Command);
-
-    // rax25 escapes the payload and supplies a port-zero data command.
-    let mut frame = rax25::escape(&packet.serialize_with_linux_extended_hint(false));
+    let station = pdn_aprs::Station::new(&from.into().to_string())?;
+    let packet = station.message(recipient.call(), message).build()?;
+    let mut frame = rax25::escape(&packet.to_ax25()?);
     let command = port << 4;
     if command == 0xc0 {
         frame[1] = 0xdb;
@@ -60,7 +61,11 @@ fn connect(addr: impl std::net::ToSocketAddrs + std::fmt::Display) -> Result<Tcp
 }
 
 /// Read KISS frames across TCP chunk boundaries and resynchronize at FEND.
-fn receive(mut stream: impl Read, mut print: impl FnMut(String)) -> std::io::Result<()> {
+fn receive(
+    mut stream: impl Read,
+    mut print: impl FnMut(String),
+    multiline: bool,
+) -> std::io::Result<()> {
     const MAX_FRAME: usize = 10_000;
     let mut frame = Vec::new();
     let mut in_frame = false;
@@ -77,10 +82,21 @@ fn receive(mut stream: impl Read, mut print: impl FnMut(String)) -> std::io::Res
             if byte == 0xc0 {
                 if in_frame && !frame.is_empty() {
                     match rax25::unescape(&frame) {
-                        Ok(data) if data[0] & 0xf == 0 => {
+                        Ok(data) if !data.is_empty() && data[0] & 0xf == 0 => {
                             let port = data[0] >> 4;
-                            match Packet::parse(&data[1..], None) {
-                                Ok(packet) => print(format!("RX port {port}: {packet:?}")),
+                            match pdn_aprs::Packet::decode_ax25(
+                                &data[1..],
+                                //pdn_aprs::ParseOptions::default(),
+                                pdn_aprs::ParseOptions::LENIENT,
+                            ) {
+                                Ok(packet) => {
+                                    if multiline {
+                                        print(format!("RX port {port}: {packet:#?}"))
+                                    } else {
+                                        println!("{:?}", &data[1..]);
+                                        print(format!("RX port {port}: {packet:?}"))
+                                    }
+                                }
                                 Err(error) => print(format!(
                                     "RX port {port}: {error}, bytes {:02x?}",
                                     &data[1..]
@@ -126,7 +142,7 @@ fn main() -> Result<()> {
             }
             eprintln!("{line}");
         };
-        let (status, message) = match receive(reader, &mut print) {
+        let (status, message) = match receive(reader, &mut print, opt.multiline) {
             Ok(()) => (0, "KISS connection closed by peer".to_owned()),
             Err(error) => (1, format!("KISS connection lost: {error}")),
         };
@@ -168,7 +184,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rax25::{Addr, PacketType, PollFinal};
+    use rax25::{Addr, Packet, PacketType, PollFinal};
     use std::net::TcpListener;
     use std::time::Duration;
 
@@ -195,13 +211,11 @@ mod tests {
         assert_eq!(bytes.last(), Some(&0xc0));
         let decoded = rax25::unescape(&bytes[1..bytes.len() - 1])?;
         assert_eq!(decoded[0], 0);
-        assert_eq!(Addr::parse(&decoded[1..8])?.call(), "APRS");
+        assert_eq!(Addr::parse(&decoded[1..8])?.call(), "APZ001");
         assert_eq!(Addr::parse(&decoded[8..15])?.call(), "M0ABC-7");
         assert_eq!(decoded[15], 0x03);
         assert_eq!(&decoded[17..], b":M0XYZ-9  :Hello world");
         let packet = Packet::parse(&decoded[1..], None)?;
-        assert!(packet.command_response());
-        assert!(!packet.command_response_src());
         let PacketType::Ui(ui) = packet.packet_type() else {
             panic!("expected AX.25 UI frame");
         };

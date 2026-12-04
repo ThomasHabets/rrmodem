@@ -26,6 +26,7 @@ stderrlog = "0.6"
 rax25 = { version = "0.3.2", default-features = false }
 rustyline = { version = "19.0.0", default-features = false }
 tempfile = "3.19"
+pdn-aprs = "1.4.0"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", features = ["term"] }
