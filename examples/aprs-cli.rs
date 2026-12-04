@@ -28,7 +28,7 @@ struct Opt {
     multiline: bool,
 }
 
-fn frame(port: u8, from: impl Into<Callsign>, line: &str) -> Result<Vec<u8>> {
+fn frame(port: u8, from: impl Into<Callsign>, line: &str) -> Result<Box<[u8]>> {
     let (recipient, message) = line
         .trim_start()
         .split_once(char::is_whitespace)
@@ -45,15 +45,7 @@ fn frame(port: u8, from: impl Into<Callsign>, line: &str) -> Result<Vec<u8>> {
 
     let station = pdn_aprs::Station::new(&from.into().to_string())?;
     let packet = station.message(recipient.call(), message).build()?;
-    let mut frame = rax25::escape(&packet.to_ax25()?);
-    let command = port << 4;
-    if command == 0xc0 {
-        frame[1] = 0xdb;
-        frame.insert(2, 0xdc);
-    } else {
-        frame[1] = command;
-    }
-    Ok(frame)
+    Ok(rax25::kiss_encapsulate(port, &packet.to_ax25()?))
 }
 
 fn connect(addr: impl std::net::ToSocketAddrs + std::fmt::Display) -> Result<TcpStream> {

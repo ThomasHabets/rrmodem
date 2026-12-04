@@ -1386,9 +1386,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rax25"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8286bbe4063c9a2c283668aac00dfc746a8ecf50b505e397f66b2ca40d250fab"
+checksum = "2cb7bc125680cf255bbbbeb948af6b2e6be1e6fb10bcd001ed2ca2990f099782"
 dependencies = [
  "bus",
  "clap",
