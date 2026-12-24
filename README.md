@@ -31,6 +31,27 @@ The file is Protocol Buffers text format. Full config documented in [the .proto
 file](proto/rrmodem.proto).
 
 
+## Example config
+
+In addition to [the example-configs directory][example-configs/].
+
+```textproto
+device {
+  audio {
+      input: "alsa:plughw:CARD=IC9700,DEV=0"
+      output: "alsa:plughw:CARD=IC9700,DEV=0"
+      sample_rate_hz: 48000
+  }
+}
+rigctld {
+    address: "localhost:4532"
+}
+kiss { tcp_listen: "[::]:7878" }
+kiss_ports { port: 0 bell202 {} }
+kiss_ports { port: 1 g3ruh {} }
+kiss_ports { port: 2 bell103 {} }
+```
+
 ## Clients
 
 ### APRS client
