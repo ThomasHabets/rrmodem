@@ -3,6 +3,8 @@
 * NEVER skip presubmits.
 * The config proto does not need to reserve old names and values. Values can
   even be reordered, as data is only ever text.
+* Use imports at top of file should be separate sections in this order: std,
+  third party crates, then this crate.
 
 ## Dependencies
 
