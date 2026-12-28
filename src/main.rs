@@ -16,6 +16,10 @@ struct Opt {
     /// List device IDs for the audio input and output settings.
     #[arg(long, conflicts_with = "config")]
     list_audio: bool,
+
+    /// Record raw received audio as a mono PCM16 AU file.
+    #[arg(long, value_name = "FILE", conflicts_with = "list_audio")]
+    capture_audio: Option<std::path::PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -25,10 +29,14 @@ fn main() -> anyhow::Result<()> {
     }
     let path = opt.config.expect("clap requires a config file");
     let config = config::load(&path)?;
+    anyhow::ensure!(
+        opt.capture_audio.is_none() || matches!(config.device, config::Device::Audio(_)),
+        "--capture-audio requires an audio device"
+    );
     anyhow::Context::with_context(config.check_features(), || {
         format!("config {}", path.display())
     })?;
-    modem::run(&config)
+    modem::run(&config, opt.capture_audio.as_deref())
 }
 
 #[cfg(feature = "audio")]

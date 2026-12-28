@@ -31,6 +31,17 @@ The file is Protocol Buffers text format. Full config documented in [the .proto
 file](proto/rrmodem.proto).
 
 
+With an audio device, use `--capture-audio FILE` to record raw input before
+carrier detection and filtering, including silence and noise.
+
+```sh
+rrmodem --config example-configs/audio.conf --capture-audio received.au
+```
+
+Each run overwrites the file with mono PCM16 AU audio at the configured
+sample rate. Recording pauses while the modem graph is inactive and resumes
+in the same file on TCP KISS reconnect, with no gap for disconnected time.
+
 ## Example config
 
 In addition to [the example-configs directory][example-configs/].

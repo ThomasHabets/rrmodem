@@ -23,6 +23,7 @@ pub(crate) use busy::validate_busy_threshold;
 mod afsk;
 mod ax25;
 mod busy;
+mod capture;
 mod g3ruh;
 mod tx;
 
@@ -276,10 +277,12 @@ impl Block for ReceivePackets {
 fn connect_audio(
     g: &mut MTGraph,
     opt: &Audio,
+    capture: Option<&capture::Capture>,
     rig_config: Option<&Rigctld>,
     tx: ReadStream<Float>,
     transmit: Option<busy::Transmit>,
 ) -> Result<busy::Receive<Float>> {
+    let rate = opt.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE);
     let mut sink = AudioSink::builder();
     let mut rig = rig_config
         .map(|rig| rigctld::Rigctld::connect(&rig.address))
@@ -319,20 +322,24 @@ fn connect_audio(
     }
     let cancel = g.cancel_token();
     // Stop reception only after playback drains and PTT has been released.
-    g.add(sink.on_eof(move || cancel.cancel()).build(
-        tx,
-        u64::from(opt.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE)),
-    )?);
+    g.add(
+        sink.on_eof(move || cancel.cancel())
+            .build(tx, u64::from(rate))?,
+    );
     let mut source = AudioSource::builder();
     if let Some(name) = &opt.input {
         source = source.device(name);
     }
-    let (source, rx) = source.build(u64::from(opt.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE)))?;
+    let (source, rx) = source.build(u64::from(rate))?;
     g.add(source);
+    let rx = match capture {
+        Some(capture) => capture.tap(g, rx, rate)?,
+        None => rx,
+    };
     busy::tap(
         g,
         rx,
-        f64::from(opt.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE)),
+        f64::from(rate),
         opt.busy_threshold_db,
         transmit,
         |sample| f64::from(sample).powi(2),
@@ -343,6 +350,7 @@ fn connect_audio(
 fn connect_audio(
     _g: &mut MTGraph,
     _opt: &Audio,
+    _capture: Option<&capture::Capture>,
     _rig_config: Option<&Rigctld>,
     _tx: ReadStream<Float>,
     _transmit: Option<busy::Transmit>,
@@ -409,7 +417,7 @@ fn connect_sdr(
     )
 }
 
-pub(crate) fn run(config: &Config) -> Result<()> {
+pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Result<()> {
     stderrlog::new()
         .module(module_path!())
         .module("rustradio")
@@ -442,6 +450,7 @@ pub(crate) fn run(config: &Config) -> Result<()> {
         })?;
     }
 
+    let capture = capture_path.map(capture::Capture::create).transpose()?;
     let session = |io| {
         let mut graph = MTGraph::new();
         *active
@@ -450,7 +459,7 @@ pub(crate) fn run(config: &Config) -> Result<()> {
         if stop.is_canceled() {
             graph.cancel_token().cancel();
         }
-        let result = run_session(config, io, &mut graph);
+        let result = run_session(config, capture.as_ref(), io, &mut graph);
         *active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -493,7 +502,12 @@ pub(crate) fn run(config: &Config) -> Result<()> {
 
 /// Run one device graph for the clients in this KISS session. The transmit
 /// sink signals cancellation after the outgoing stream has drained.
-fn run_session(config: &Config, io: KissIo, g: &mut MTGraph) -> Result<()> {
+fn run_session(
+    config: &Config,
+    capture: Option<&capture::Capture>,
+    io: KissIo,
+    g: &mut MTGraph,
+) -> Result<()> {
     info!("Setting up device");
     let (kiss, rx) = io;
     let (source, input) = ReaderSource::new(rx)?;
@@ -504,7 +518,8 @@ fn run_session(config: &Config, io: KissIo, g: &mut MTGraph) -> Result<()> {
             let rate = audio.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE) as usize;
             let tx = tx::serialize(g, packets, &config.ports, rate, audio_backend)?;
             let transmit = (!audio.full_duplex).then(busy::Transmit::default);
-            let (rx, busy) = connect_audio(g, audio, config.rigctld.as_ref(), tx, transmit)?;
+            let (rx, busy) =
+                connect_audio(g, audio, capture, config.rigctld.as_ref(), tx, transmit)?;
             receive(g, rx, rate, busy, &config.ports, audio_backend)?
         }
         Device::Sdr(sdr) => {
