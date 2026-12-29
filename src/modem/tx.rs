@@ -49,7 +49,11 @@ pub(super) fn transmit<T: Sample>(
             routes[usize::from(*port)] = Some(outputs.len());
         }
         let (packets, reader) = new_nocopy_stream();
-        inputs.push((backend(kind).tx)(g, reader, rate, &group[0].1)?);
+        let (port, settings) = group[0];
+        let name = format!("tx/{}/port-{port}", kind.name());
+        let reader = reader.with_name(format!("{name}/packets"));
+        let bursts = (backend(kind).tx)(g, reader, rate, settings)?;
+        inputs.push(bursts.with_name(format!("{name}/waveform-bursts")));
         outputs.push(packets);
     }
     g.add(DispatchPackets {
@@ -59,12 +63,14 @@ pub(super) fn transmit<T: Sample>(
         pending: None,
     });
     let (output, bursts) = new_nocopy_stream();
+    let bursts = bursts.with_name("tx/merged-waveform-bursts");
     g.add(MergeBursts {
         inputs,
         output,
         next: 0,
     });
-    Ok(blockchain![g, bursts, PduToStream::new(bursts)?])
+    let samples = blockchain![g, bursts, PduToStream::new(bursts)?];
+    Ok(samples.with_name("tx/device-samples"))
 }
 
 /// Route KISS payloads by port and hold one packet when its branch is full.

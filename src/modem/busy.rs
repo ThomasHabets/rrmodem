@@ -150,6 +150,8 @@ pub(super) fn tap<T: Sample>(
     let mut state_samples = 0u64;
     let (tee, data, level) = Tee::new(input)?;
     graph.add(tee);
+    let data = data.with_name("rx/demodulator-input");
+    let level = level.with_name("rx/carrier-detector-input");
     let (map, busy) = Map::keep_tags(level, "ChannelBusy", move |value| {
         // Keep receive detection running during TX, so TX-off cannot falsely
         // clear a channel that still has a received carrier.

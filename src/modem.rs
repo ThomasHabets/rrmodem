@@ -165,6 +165,16 @@ struct Builders {
 }
 
 impl ModemKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bell202 => "bell202",
+            Self::Bell103 => "bell103",
+            Self::G3ruh => "g3ruh",
+            #[cfg(test)]
+            Self::Test => "test",
+        }
+    }
+
     fn builders(self) -> &'static Builders {
         match self {
             Self::Bell202 => &afsk::BELL202,
@@ -216,12 +226,18 @@ fn receive<T: rustradio::Sample>(
     let (last, others) = groups.split_last().expect("validated KISS ports");
     let mut input = input;
     let mut inputs = Vec::with_capacity(ports.len());
-    for (kind, group) in others {
+    // The first KISS port distinguishes groups with different Bell 103 tones.
+    let name = |kind: ModemKind, group: &[&Port]| {
+        format!("rx/{}/port-{}/device-samples", kind.name(), group[0].0)
+    };
+    for (index, (kind, group)) in others.iter().enumerate() {
         let (tee, branch, rest) = Tee::new(input)?;
         g.add(tee);
+        let branch = branch.with_name(name(*kind, group));
         inputs.extend((backend(*kind).rx)(g, branch, rate, group)?);
-        input = rest;
+        input = rest.with_name(format!("rx/fanout/{}", index + 1));
     }
+    let input = input.with_name(name(last.0, &last.1));
     inputs.extend((backend(last.0).rx)(g, input, rate, &last.1)?);
     let (output, packets) = rustradio::stream::new_nocopy_stream();
     g.add(ReceivePackets {
@@ -755,6 +771,85 @@ mod tests {
 
     fn mixed_ports() -> [(u8, Modem); 2] {
         [(0, Modem::default()), (1, Modem::g3ruh())]
+    }
+
+    fn stream_name_matches(actual: &str, expected: &str) -> bool {
+        // RustRadio appends a numeric suffix when another live graph uses the name.
+        actual == expected
+            || actual
+                .strip_prefix(expected)
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .is_some_and(|suffix| suffix.split('-').all(|part| part.parse::<usize>().is_ok()))
+    }
+
+    #[test]
+    fn receive_topology_names_modem_and_port_streams() -> Result<()> {
+        let ports = [
+            (0, Modem::default()),
+            (1, Modem::g3ruh()),
+            (2, Modem::default()),
+            (3, bell103(1070.0, 1270.0)),
+            (4, bell103(1270.0, 1070.0)),
+        ];
+        let mut graph = MTGraph::new();
+        let input = blockchain![graph, prev, VectorSource::new(vec![0.0f32])?];
+        let _output = receive(&mut graph, input, 48000, None, &ports, audio_backend)?;
+        let topology = graph.topology().expect("MTGraph topology");
+        for name in [
+            "rx/bell202/port-0/device-samples",
+            "rx/g3ruh/port-1/device-samples",
+            "rx/bell103/port-3/device-samples",
+            "rx/bell103/port-4/device-samples",
+            "rx/bell202/port-0/symbol-samples",
+            "rx/bell202/port-2/symbol-samples",
+            "rx/fanout/1",
+            "rx/fanout/2",
+        ] {
+            assert!(
+                topology
+                    .connections
+                    .iter()
+                    .any(|edge| stream_name_matches(&edge.stream_name, name)),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transmit_topology_names_modulator_connections() -> Result<()> {
+        let ports = mixed_ports();
+        let mut graph = MTGraph::new();
+        let input = blockchain![graph, prev, VectorSource::new(kiss(&packet()))?];
+        let packets = tx::packets(&mut graph, input);
+        let samples = tx::transmit(&mut graph, packets, &ports, 48000, audio_backend)?;
+        graph.add(VectorSink::new(samples, 100));
+        let topology = graph.topology().expect("MTGraph topology");
+        for (modem, port) in [("bell202", 0), ("g3ruh", 1)] {
+            let packets = format!("tx/{modem}/port-{port}/packets");
+            let bursts = format!("tx/{modem}/port-{port}/waveform-bursts");
+            assert!(
+                topology.connections.iter().any(|edge| {
+                    stream_name_matches(&edge.stream_name, &packets)
+                        && topology.blocks[edge.source] == "DispatchModemPackets"
+                }),
+                "{packets}"
+            );
+            assert!(
+                topology.connections.iter().any(|edge| {
+                    stream_name_matches(&edge.stream_name, &bursts)
+                        && topology.blocks[edge.target] == "MergeModemBursts"
+                }),
+                "{bursts}"
+            );
+        }
+        assert!(
+            topology
+                .connections
+                .iter()
+                .any(|edge| stream_name_matches(&edge.stream_name, "tx/device-samples"))
+        );
+        Ok(())
     }
 
     #[test]

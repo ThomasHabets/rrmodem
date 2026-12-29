@@ -38,7 +38,12 @@ pub(super) fn receive(
 ) -> anyhow::Result<Received> {
     let (last, others) = ports.split_last().expect("nonempty modem group");
     let mut out = Vec::with_capacity(ports.len());
-    let build = |g: &mut MTGraph, prev, port: &Port| -> rustradio::Result<_> {
+    let build = |g: &mut MTGraph, prev: ReadStream<Float>, port: &Port| -> rustradio::Result<_> {
+        let prev = prev.with_name(format!(
+            "rx/{}/port-{}/symbol-samples",
+            port.1.kind().name(),
+            port.0
+        ));
         let settings = timing(port);
         let prev = blockchain![
             g,
@@ -63,7 +68,11 @@ pub(super) fn receive(
         let (tee, branch, rest) = Tee::new(symbols)?;
         g.add(tee);
         out.push(build(g, branch, port)?);
-        symbols = rest;
+        symbols = rest.with_name(format!(
+            "rx/{}/symbols/after-port-{}",
+            port.1.kind().name(),
+            port.0
+        ));
     }
     out.push(build(g, symbols, last)?);
     Ok(out)

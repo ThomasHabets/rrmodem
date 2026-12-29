@@ -38,6 +38,8 @@ impl Capture {
         rate: u32,
     ) -> Result<ReadStream<Float>> {
         let (tee, rx, recording) = Tee::new(input)?;
+        let rx = rx.with_name("rx/captured-audio");
+        let recording = recording.with_name("rx/au-encoder-input");
         let (mut encoder, bytes) = AuEncode::new(recording, Encoding::Pcm16, rate, 1)?;
         // Before the tee runs, the encoder can only emit its AU header.
         // Leave it for the writer on the first session, discard it on reconnect.
