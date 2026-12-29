@@ -14,12 +14,19 @@ use rustradio::stream::{NCReadStream, ReadStream};
 use super::{Port, Received};
 use crate::config::SymbolTiming;
 
+/// Take one AX.25 packet per byte vector, without KISS framing or FCS.
+/// Add the FCS and return a vector of HDLC bits per packet, one bit per
+/// byte, including flags and stuffed zeros, before NRZI encoding.
 pub(super) fn frame(g: &mut MTGraph, prev: NCReadStream<Vec<u8>>) -> NCReadStream<Vec<u8>> {
     let prev = blockchain![g, prev, FcsAdder::new(prev), HdlcFramer::new(prev)];
     prev
 }
 
-// Shared receive path stuff between at least Bell202 and G3RUH.
+/// The signed NRZI waveform arrives at `rate` samples per second. Clock
+/// recovery selects one sample per symbol at `baud` symbols per second.
+/// After slicing and NRZI decoding, `decode` receives one hard bit per byte
+/// and must return HDLC bits (G3RUH needs descrambling here).
+/// Each port gets FCS-checked AX.25 packets with flags, stuffing and FCS removed.
 pub(super) fn receive(
     g: &mut MTGraph,
     mut symbols: ReadStream<Float>,

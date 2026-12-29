@@ -23,7 +23,8 @@ use crate::config::{Modem, ModemKind};
 
 const TX_CUTOFF: Float = 8800.0;
 
-/// Scramble the framed bits before NRZI encoding and symbol expansion.
+/// Take AX.25 packet bytes without FCS, frame and scramble them, then
+/// emit NRZI levels (0 or 1) at `rate` samples per second.
 fn symbols(
     g: &mut MTGraph,
     packets: NCReadStream<Vec<u8>>,
@@ -34,6 +35,7 @@ fn symbols(
     resample_symbols(g, prev, ModemKind::G3ruh.baud(), rate)
 }
 
+/// Low-pass real discriminator audio at the device rate before symbol recovery.
 fn filter_audio_rx(
     g: &mut MTGraph,
     prev: ReadStream<Float>,
@@ -54,6 +56,7 @@ fn filter_audio_rx(
     ])
 }
 
+/// Limit the bandwidth of device-rate complex I/Q before resampling and FM demodulation.
 #[cfg(any(feature = "soapysdr", test))]
 fn filter_iq_rx(
     g: &mut MTGraph,
@@ -75,7 +78,8 @@ fn filter_iq_rx(
     ])
 }
 
-/// Produce a filtered two-level waveform for the radio’s direct modulation input.
+/// Each `bits` vector holds one AX.25 packet in bytes. Return one filtered
+/// two-level waveform per packet at the radio's audio sample rate.
 fn audio(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
@@ -96,7 +100,8 @@ fn audio(
     Ok(collect(g, prev, FILTER_LENGTH, &[]))
 }
 
-/// FM-modulate at the intermediate rate, then resample and shape the I/Q burst.
+/// FM-modulate each AX.25 packet in `bits` and return a filtered complex
+/// I/Q burst per packet at the SDR sample rate.
 #[cfg(any(feature = "soapysdr", test))]
 fn iq(
     g: &mut MTGraph,
@@ -141,6 +146,7 @@ pub(super) static BUILDERS: Builders = Builders {
     },
 };
 
+/// Receive real discriminator audio at `rate` Hz carrying the G3RUH baseband waveform.
 fn receive_audio(
     g: &mut MTGraph,
     input: ReadStream<Float>,
@@ -151,6 +157,7 @@ fn receive_audio(
     receive_baseband(g, symbols, rate, ports)
 }
 
+/// Receive complex FM samples at the SDR rate and recover the G3RUH baseband waveform.
 #[cfg(any(feature = "soapysdr", test))]
 fn receive_iq(
     g: &mut MTGraph,
@@ -164,6 +171,8 @@ fn receive_iq(
     receive_baseband(g, prev, super::RX_RATE, ports)
 }
 
+/// Take signed samples of the scrambled, NRZI-encoded waveform at `rate` Hz.
+/// Clock recovery, slicing and NRZI decoding precede descrambling.
 fn receive_baseband(
     g: &mut MTGraph,
     input: ReadStream<Float>,

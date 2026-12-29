@@ -15,7 +15,8 @@ use crate::config::ModemKind;
 #[cfg(any(feature = "soapysdr", test))]
 pub(super) const IF_RATE: usize = 48000;
 
-/// Decode raw KISS data packets with their wire-port tags.
+/// Decode escaped KISS wire bytes into data payloads, one vector per
+/// packet. The port comes from the command byte and travels as a tag.
 pub(super) fn packets(g: &mut MTGraph, prev: ReadStream<u8>) -> NCReadStream<Vec<u8>> {
     let prev = blockchain![g, prev, KissFrame::new(prev), KissDecode::new(prev)];
     prev
@@ -31,8 +32,9 @@ fn port(tags: &[rustradio::stream::Tag]) -> Option<usize> {
 
 pub(super) const BURST_LENGTH: &str = "tx_burst_length";
 
-/// Build one persistent branch per configured modem type and send complete
-/// waveforms through a single output stream in input packet order.
+/// Route port-tagged KISS payloads to the modulators in arrival order.
+/// Emit device-rate audio or I/Q with a `BURST_LENGTH` sample count on
+/// the first sample of each burst.
 pub(super) fn serialize<T: Sample>(
     g: &mut MTGraph,
     input: NCReadStream<Vec<u8>>,
@@ -220,8 +222,8 @@ impl<T: Sample> Block for Collect<T> {
     }
 }
 
-/// Collect the exact output length from a start tag and the ordered rate
-/// conversions. Skip samples outside the tagged waveforms.
+/// Split audio or I/Q samples into one vector per burst. The `marker` tag
+/// gives the length before the rate conversions in `ratios`. Skip padding.
 pub(super) fn collect<T: Sample>(
     g: &mut MTGraph,
     input: ReadStream<T>,
@@ -247,6 +249,8 @@ pub(super) fn collect<T: Sample>(
     reader
 }
 
+/// Take one bit per byte at `baud` (HDLC bits, scrambled for G3RUH).
+/// NRZI-encode and repeat the 0/1 levels at `rate` samples per second.
 pub(super) fn resample_symbols(
     g: &mut MTGraph,
     prev: ReadStream<u8>,
@@ -266,6 +270,7 @@ pub(super) fn resample_symbols(
 
 pub(super) const FILTER_LENGTH: &str = "tx_filter_length";
 
+/// Flatten one audio or I/Q vector per burst into a sample stream for the FIR.
 /// Pad each waveform to flush the FIR tail and fill the final FFT batch.
 /// Tag the waveform plus its tail so the collector can discard batch padding.
 pub(super) fn filter_input<T: Sample>(

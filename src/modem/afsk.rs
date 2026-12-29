@@ -23,8 +23,8 @@ mod bell202;
 
 const IQ_FM_DEVIATION: f64 = 5000.0;
 
-/// Recover the two AFSK tones and center the discriminator output around zero
-/// for the symbol slicer.
+/// Discriminate real AFSK audio at `RX_RATE`. Each output sample is the
+/// filtered phase increment in radians per sample relative to `center_freq`.
 fn prepare_rx(
     g: &mut MTGraph,
     prev: ReadStream<Float>,
@@ -58,7 +58,8 @@ fn tones(settings: &Modem) -> Bell103Tones {
     })
 }
 
-/// Generate continuous-phase AFSK for audio or as input to Bell 202 SDR FM.
+/// Each `bits` item is an AX.25 packet in bytes, before FCS and HDLC framing.
+/// Return continuous-phase AFSK audio at `rate` Hz with tagged burst starts.
 fn bell_audio(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
@@ -83,6 +84,7 @@ fn bell_audio(
     ])
 }
 
+/// Convert each unframed AX.25 packet in `bits` to a vector of mono audio samples at `rate` Hz.
 fn audio(
     g: &mut MTGraph,
     bits: NCReadStream<Vec<u8>>,
@@ -98,6 +100,7 @@ fn audio(
     ))
 }
 
+/// Convert each AX.25 packet in `bits` to device-rate I/Q by FM-modulating Bell 202 audio.
 #[cfg(any(feature = "soapysdr", test))]
 fn iq(
     g: &mut MTGraph,
@@ -146,6 +149,7 @@ pub(super) static BELL103: Builders = Builders {
     },
 };
 
+/// Convert AX.25 packet bytes directly to Bell 103 I/Q bursts at `rate` Hz, one per packet.
 #[cfg(any(feature = "soapysdr", test))]
 fn direct_fsk(
     g: &mut MTGraph,
@@ -172,6 +176,7 @@ fn direct_fsk(
     Ok(collect(g, prev, TAG_START, &[(baud, rate)]))
 }
 
+/// Demodulate device-rate Bell 103 I/Q. The two tones are RF offsets about the tuned frequency.
 #[cfg(any(feature = "soapysdr", test))]
 fn receive_direct_fsk(
     g: &mut MTGraph,
@@ -197,6 +202,7 @@ fn receive_direct_fsk(
     decode(g, prev, RX_RATE, ports)
 }
 
+/// Receive real mono audio containing Bell 103 or Bell 202 tones at a sample rate of `rate` Hz.
 fn receive_audio(
     g: &mut MTGraph,
     input: ReadStream<Float>,
@@ -214,6 +220,7 @@ fn receive_audio(
     receive_baseband(g, input, ports)
 }
 
+/// FM-demodulate device-rate I/Q to recover Bell 202 audio before detecting its tones.
 #[cfg(any(feature = "soapysdr", test))]
 fn receive_iq(
     g: &mut MTGraph,
@@ -226,6 +233,7 @@ fn receive_iq(
     receive_baseband(g, prev, ports)
 }
 
+/// Take real AFSK audio at `RX_RATE` from a sound card or the SDR FM discriminator.
 fn receive_baseband(
     g: &mut MTGraph,
     input: ReadStream<Float>,
@@ -243,6 +251,10 @@ fn receive_baseband(
     decode(g, symbols, RX_RATE, ports)
 }
 
+/// `symbols` is an oversampled NRZI waveform at `rate` Hz. Positive samples
+/// indicate the higher frequency. The discriminator gives signed frequency offsets,
+/// while the coherent Bell 202 detector gives hard levels of −1 or +1.
+/// AX.25 clock recovery and slicing still have to select one level per symbol.
 fn decode(
     g: &mut MTGraph,
     mut symbols: ReadStream<Float>,

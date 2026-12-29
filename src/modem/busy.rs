@@ -130,8 +130,8 @@ pub(crate) fn validate_busy_threshold(threshold: f64) -> Result<()> {
     Ok(())
 }
 
-/// Leave the receive path untouched when disabled. Otherwise fork the samples
-/// and report one state per sample, so packet absence never stalls detection.
+/// Pass through device-rate audio or I/Q unchanged. When enabled, also
+/// emit one byte per sample (1 for received carrier or active TX, 0 for idle).
 pub(super) fn tap<T: Sample>(
     graph: &mut MTGraph,
     input: ReadStream<T>,

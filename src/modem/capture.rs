@@ -29,6 +29,8 @@ impl Capture {
         })
     }
 
+    /// Copy raw mono device samples at `rate` Hz to the AU encoder and
+    /// pass the original floating-point samples on to the receiver.
     pub(super) fn tap(
         &self,
         g: &mut MTGraph,

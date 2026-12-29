@@ -139,6 +139,8 @@ impl Hub {
         }
         Ok(())
     }
+    /// Both directions carry escaped KISS wire bytes. The graph writes RX
+    /// frames to clients and reads their queued TX frames.
     fn io(self: &Arc<Self>) -> KissIo {
         (
             Box::new(HubWriter {

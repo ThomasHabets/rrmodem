@@ -105,7 +105,7 @@ fn get_kiss_tty(
     Ok((File::from(master), slave))
 }
 
-// Resample from whatever the input is into the comfortable RX IF rate.
+/// Convert device-rate audio or complex I/Q samples to `RX_RATE` before demodulation.
 fn resample<T: rustradio::Sample>(
     g: &mut MTGraph,
     prev: ReadStream<T>,
@@ -136,16 +136,16 @@ fn resample_to<T: rustradio::Sample>(
 
 /// A logical KISS port number and its validated modem settings.
 type Port = (u8, Modem);
-/// KISS port and decoded packet streams used for KISS output.
+/// One stream per logical port. Each vector holds one decoded packet before KISS encoding.
 type Received = Vec<(u8, NCReadStream<Vec<u8>>)>;
-/// Build a persistent branch from raw KISS payloads to device-rate waveform PDUs.
+/// Map each KISS data payload (no command byte) to one vector of device-rate samples.
 type TxBuilder<T> = fn(
     &mut MTGraph,
     NCReadStream<Vec<u8>>,
     usize, // rate
     &Modem,
 ) -> rustradio::Result<NCReadStream<Vec<T>>>;
-/// Build receive paths for a group of ports that share one modulation.
+/// Share continuous device-rate audio or I/Q samples across ports with the same modulation.
 type RxBuilder<T> =
     fn(&mut MTGraph, ReadStream<T>, usize /* rate */, &[&Port]) -> Result<Received>;
 
@@ -199,7 +199,9 @@ fn port_groups(ports: &[Port]) -> Vec<(ModemKind, Vec<&Port>)> {
     groups
 }
 
-/// Give each modulation access to the device stream and merge its decoded packets.
+/// Demodulate mono audio or complex I/Q sampled at `rate` Hz. The optional
+/// busy stream carries one idle (0) or busy (1) value per device sample.
+/// Return escaped KISS wire bytes for decoded packets and busy changes.
 fn receive<T: rustradio::Sample>(
     g: &mut MTGraph,
     input: ReadStream<T>,
@@ -282,7 +284,8 @@ impl Block for ReceivePackets {
     }
 }
 
-// Connect rx and tx rustradio graph components for audio device.
+/// Play mono TX samples tagged with each burst's length in samples.
+/// Return raw mono input at the same device rate and optional busy states.
 #[cfg(feature = "audio")]
 fn connect_audio(
     g: &mut MTGraph,
@@ -368,7 +371,8 @@ fn connect_audio(
     anyhow::bail!("audio mode requires building with --features audio")
 }
 
-// Connect rx and tx rustradio graph components for SDR device.
+/// Transmit complex I/Q samples tagged with each burst's length in samples.
+/// Return received I/Q at the same device rate and optional busy states.
 #[cfg(feature = "soapysdr")]
 fn connect_sdr(
     g: &mut MTGraph,
@@ -510,8 +514,8 @@ pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Re
     })
 }
 
-/// Run one device graph for the clients in this KISS session. The transmit
-/// sink signals cancellation after the outgoing stream has drained.
+/// Read escaped KISS frames from clients for transmission and write received
+/// frames and busy reports back to them. The TX sink cancels the graph after draining.
 fn run_session(
     config: &Config,
     capture: Option<&capture::Capture>,

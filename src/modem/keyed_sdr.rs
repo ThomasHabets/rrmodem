@@ -49,6 +49,8 @@ pub(super) struct Sink<I = Radio> {
 }
 
 impl Sink<Radio> {
+    /// Take complex I/Q at the configured SDR rate. Each burst starts
+    /// with a `BURST_LENGTH` tag giving its total number of samples.
     pub(super) fn new(
         device: &Device,
         config: &Sdr,
