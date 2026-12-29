@@ -8,6 +8,7 @@ use rustradio::stream::{
 };
 use rustradio::{Result, Sample};
 
+use super::packet_capture::{Capture, Direction};
 use super::{Backend, Port, port_groups};
 use crate::config::ModemKind;
 
@@ -40,6 +41,7 @@ pub(super) fn transmit<T: Sample>(
     ports: &[Port],
     rate: usize,
     backend: impl Fn(ModemKind) -> &'static Backend<T>,
+    capture: Option<&Capture>,
 ) -> Result<ReadStream<T>> {
     let mut outputs = Vec::new();
     let mut inputs = Vec::new();
@@ -61,6 +63,7 @@ pub(super) fn transmit<T: Sample>(
         input,
         outputs,
         pending: None,
+        capture: capture.cloned(),
     });
     let (output, bursts) = new_nocopy_stream();
     let bursts = bursts.with_name("tx/merged-waveform-bursts");
@@ -79,6 +82,7 @@ struct DispatchPackets {
     input: NCReadStream<Vec<u8>>,
     outputs: Vec<NCWriteStream<Vec<u8>>>,
     pending: Option<(usize, Vec<u8>)>,
+    capture: Option<Capture>,
 }
 
 impl BlockName for DispatchPackets {
@@ -103,17 +107,20 @@ impl BlockEOF for DispatchPackets {
 
 impl Block for DispatchPackets {
     fn work(&mut self) -> Result<BlockRet<'_>> {
-        let (index, packet) = match self.pending.take() {
+        let (port, packet) = match self.pending.take() {
             Some(pending) => pending,
             None => {
                 let Some((packet, tags)) = self.input.pop() else {
                     return Ok(BlockRet::WaitForStream(&self.input, 1));
                 };
-                let Some(index) = port(&tags).and_then(|port| self.routes[port]) else {
+                let Some(port) = port(&tags) else {
                     return Ok(BlockRet::Again);
                 };
-                (index, packet)
+                (port, packet)
             }
+        };
+        let Some(index) = self.routes[port] else {
+            return Ok(BlockRet::Again);
         };
         let output = &self.outputs[index];
         if output.closed() {
@@ -122,8 +129,11 @@ impl Block for DispatchPackets {
             ));
         }
         if output.remaining() == 0 {
-            self.pending = Some((index, packet));
+            self.pending = Some((port, packet));
             return Ok(BlockRet::WaitForStream(output, 1));
+        }
+        if let Some(capture) = &self.capture {
+            capture.record(Direction::Tx, port, &packet);
         }
         output.push(packet, []);
         Ok(BlockRet::Again)
@@ -375,6 +385,7 @@ mod tests {
             input,
             outputs: vec![branch],
             pending: None,
+            capture: None,
         };
         assert!(matches!(dispatcher.work()?, BlockRet::WaitForStream(_, 1)));
         assert!(!dispatcher.eof());

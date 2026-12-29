@@ -17,6 +17,10 @@ struct Opt {
     #[arg(long, conflicts_with = "config")]
     list_audio: bool,
 
+    /// Record received and outgoing AX.25 packets in a new pcapng file.
+    #[arg(long, value_name = "FILE", conflicts_with = "list_audio")]
+    capture: Option<std::path::PathBuf>,
+
     /// Record raw received audio as a mono PCM16 AU file.
     #[arg(long, value_name = "FILE", conflicts_with = "list_audio")]
     capture_audio: Option<std::path::PathBuf>,
@@ -33,10 +37,18 @@ fn main() -> anyhow::Result<()> {
         opt.capture_audio.is_none() || matches!(config.device, config::Device::Audio(_)),
         "--capture-audio requires an audio device"
     );
+    anyhow::ensure!(
+        opt.capture.is_none() || opt.capture != opt.capture_audio,
+        "--capture and --capture-audio require separate destinations"
+    );
     anyhow::Context::with_context(config.check_features(), || {
         format!("config {}", path.display())
     })?;
-    modem::run(&config, opt.capture_audio.as_deref())
+    modem::run(
+        &config,
+        opt.capture_audio.as_deref(),
+        opt.capture.as_deref(),
+    )
 }
 
 #[cfg(feature = "audio")]

@@ -42,6 +42,26 @@ Each run overwrites the file with mono PCM16 AU audio at the configured
 sample rate. Recording pauses while the modem graph is inactive and resumes
 in the same file on TCP KISS reconnect, with no gap for disconnected time.
 
+## Capture AX.25 packets
+
+Use `--capture FILE` with either an audio or SDR device.
+
+```sh
+rrmodem --config example-configs/audio.conf --capture packets.pcapng
+tshark -r packets.pcapng -V
+```
+
+The destination must be new. The file stays open across KISS reconnects.
+Use separate paths when recording packets and audio in the same run.
+
+The file contains raw AX.25 packets without KISS framing or FCS. Each
+record has a direction flag and a comment with its logical KISS port and
+modem, including tone frequencies for Bell 103. RX records are packets
+that passed decoding and FCS validation. TX records mark dispatch to a
+modulator, so a queued packet can appear even if transmission is interrupted.
+If a capture write fails, rrmodem logs the error, disables packet capture,
+and continues running.
+
 ## Example config
 
 In addition to [the example-configs directory][example-configs/].

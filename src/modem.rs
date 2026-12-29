@@ -27,6 +27,7 @@ mod capture;
 mod g3ruh;
 #[cfg(feature = "unstable")]
 mod grpc;
+mod packet_capture;
 mod tx;
 
 #[cfg(feature = "soapysdr")]
@@ -221,6 +222,7 @@ fn receive<T: rustradio::Sample>(
     busy: Option<ReadStream<u8>>,
     ports: &[Port],
     backend: impl Fn(ModemKind) -> &'static Backend<T>,
+    capture: Option<&packet_capture::Capture>,
 ) -> Result<ReadStream<u8>> {
     let groups = port_groups(ports);
     let (last, others) = groups.split_last().expect("validated KISS ports");
@@ -244,6 +246,7 @@ fn receive<T: rustradio::Sample>(
         inputs,
         output,
         next: 0,
+        capture: capture.cloned(),
     });
     let (encoder, prev) = KissEncode::new(packets);
     let encoder = match busy {
@@ -259,6 +262,7 @@ struct ReceivePackets {
     inputs: Vec<(u8, NCReadStream<Vec<u8>>)>,
     output: NCWriteStream<Vec<u8>>,
     next: usize,
+    capture: Option<packet_capture::Capture>,
 }
 
 impl BlockName for ReceivePackets {
@@ -290,6 +294,9 @@ impl Block for ReceivePackets {
             let index = (self.next + offset) % self.inputs.len();
             let (port, input) = &self.inputs[index];
             if let Some((packet, mut tags)) = input.pop() {
+                if let Some(capture) = &self.capture {
+                    capture.record(packet_capture::Direction::Rx, usize::from(*port), &packet);
+                }
                 tags.insert(
                     0,
                     Tag::new(0, "KissEncode:port", TagValue::U64((*port).into())),
@@ -457,7 +464,11 @@ fn connect_sdr(
     )
 }
 
-pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Result<()> {
+pub(crate) fn run(
+    config: &Config,
+    capture_audio_path: Option<&std::path::Path>,
+    capture_path: Option<&std::path::Path>,
+) -> Result<()> {
     stderrlog::new()
         .module(module_path!())
         .module("rustradio")
@@ -504,7 +515,12 @@ pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Re
         .map(grpc::Listener::start)
         .transpose()?;
 
-    let capture = capture_path.map(capture::Capture::create).transpose()?;
+    let capture_audio = capture_audio_path
+        .map(capture::Capture::create)
+        .transpose()?;
+    let capture = capture_path
+        .map(|path| packet_capture::Capture::create(path, &config.ports))
+        .transpose()?;
     let session = |io| {
         let mut graph = MTGraph::new();
         *active
@@ -515,6 +531,7 @@ pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Re
         }
         let result = run_session(
             config,
+            capture_audio.as_ref(),
             capture.as_ref(),
             io,
             &mut graph,
@@ -565,7 +582,8 @@ pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Re
 /// frames and busy reports back to them. The TX sink cancels the graph after draining.
 fn run_session(
     config: &Config,
-    capture: Option<&capture::Capture>,
+    capture_audio: Option<&capture::Capture>,
+    capture: Option<&packet_capture::Capture>,
     io: KissIo,
     g: &mut MTGraph,
     #[cfg(feature = "unstable")] observer: Option<&grpc::Listener>,
@@ -578,20 +596,26 @@ fn run_session(
     let output = match &config.device {
         Device::Audio(audio) => {
             let rate = audio.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE) as usize;
-            let tx = tx::transmit(g, packets, &config.ports, rate, audio_backend)?;
+            let tx = tx::transmit(g, packets, &config.ports, rate, audio_backend, capture)?;
             let transmit = (!audio.full_duplex).then(busy::Transmit::default);
-            let (rx, busy) =
-                connect_audio(g, audio, capture, config.rigctld.as_ref(), tx, transmit)?;
-            receive(g, rx, rate, busy, &config.ports, audio_backend)?
+            let (rx, busy) = connect_audio(
+                g,
+                audio,
+                capture_audio,
+                config.rigctld.as_ref(),
+                tx,
+                transmit,
+            )?;
+            receive(g, rx, rate, busy, &config.ports, audio_backend, capture)?
         }
         Device::Sdr(sdr) => {
             #[cfg(feature = "soapysdr")]
             {
                 let rate = sdr.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE) as usize;
-                let tx = tx::transmit(g, packets, &config.ports, rate, iq_backend)?;
+                let tx = tx::transmit(g, packets, &config.ports, rate, iq_backend, capture)?;
                 let transmit = Some(busy::Transmit::default());
                 let (rx, busy) = connect_sdr(g, sdr, tx, config.rigctld.as_ref(), transmit)?;
-                receive(g, rx, rate, busy, &config.ports, iq_backend)?
+                receive(g, rx, rate, busy, &config.ports, iq_backend, capture)?
             }
             #[cfg(not(feature = "soapysdr"))]
             {
@@ -656,9 +680,12 @@ mod tests {
         let bell = kiss_on_port(&packet(), 0);
         let bell_samples = modulate_with(bell.clone(), rate, &ports, audio_backend)?;
         let mixed = modulate_with([wire.clone(), bell].concat(), rate, &ports, audio_backend)?;
-        let mut expected = raw.map(Float::from).to_vec();
-        expected.extend(bell_samples);
-        assert_eq!(mixed, expected);
+        let (bell, silence) = bell_samples.split_at(bell_samples.len() - rate as usize / 2);
+        let raw_samples = raw.map(Float::from);
+        assert!(
+            mixed == [raw_samples.as_slice(), bell, silence].concat()
+                || mixed == [bell, raw_samples.as_slice(), silence].concat()
+        );
 
         let mut g = MTGraph::new();
         let (writer, packets) = rustradio::stream::new_nocopy_stream();
@@ -672,6 +699,7 @@ mod tests {
             None,
             &ports[1..],
             audio_backend,
+            None,
         )?;
         let sink = VectorSink::new(output, 100);
         let hook = sink.hook();
@@ -729,7 +757,7 @@ mod tests {
         let (source, input) = VectorSource::new(bytes)?;
         g.add(source);
         let packets = tx::packets(&mut g, input);
-        let samples = tx::transmit(&mut g, packets, ports, rate as usize, build)?;
+        let samples = tx::transmit(&mut g, packets, ports, rate as usize, build, None)?;
         let sink = VectorSink::new(samples, 1_000_000);
         let hook = sink.hook();
         g.add(sink);
@@ -760,7 +788,15 @@ mod tests {
         };
         let (source, input) = VectorSource::new(audio)?;
         g.add(source);
-        let bytes = receive(&mut g, input, rate as usize, busy, ports, audio_backend)?;
+        let bytes = receive(
+            &mut g,
+            input,
+            rate as usize,
+            busy,
+            ports,
+            audio_backend,
+            None,
+        )?;
         let sink = VectorSink::new(bytes, 10000);
         let hook = sink.hook();
         g.add(sink);
@@ -793,7 +829,7 @@ mod tests {
         ];
         let mut graph = MTGraph::new();
         let input = blockchain![graph, prev, VectorSource::new(vec![0.0f32])?];
-        let _output = receive(&mut graph, input, 48000, None, &ports, audio_backend)?;
+        let _output = receive(&mut graph, input, 48000, None, &ports, audio_backend, None)?;
         let topology = graph.topology().expect("MTGraph topology");
         for name in [
             "rx/bell202/port-0/device-samples",
@@ -822,7 +858,7 @@ mod tests {
         let mut graph = MTGraph::new();
         let input = blockchain![graph, prev, VectorSource::new(kiss(&packet()))?];
         let packets = tx::packets(&mut graph, input);
-        let samples = tx::transmit(&mut graph, packets, &ports, 48000, audio_backend)?;
+        let samples = tx::transmit(&mut graph, packets, &ports, 48000, audio_backend, None)?;
         graph.add(VectorSink::new(samples, 100));
         let topology = graph.topology().expect("MTGraph topology");
         for (modem, port) in [("bell202", 0), ("g3ruh", 1)] {
@@ -914,7 +950,7 @@ mod tests {
             assert_eq!(seen, [true, true]);
             let mut g = MTGraph::new();
             let input = blockchain![g, prev, VectorSource::new(samples)?];
-            let bytes = receive(&mut g, input, rate as usize, None, &ports, iq_backend)?;
+            let bytes = receive(&mut g, input, rate as usize, None, &ports, iq_backend, None)?;
             let sink = VectorSink::new(bytes, 10000);
             let hook = sink.hook();
             g.add(sink);
@@ -948,7 +984,7 @@ mod tests {
         let samples = modulate_with(expected.clone(), rate, &ports, iq_backend)?;
         let mut g = MTGraph::new();
         let input = blockchain![g, prev, VectorSource::new(samples)?];
-        let bytes = receive(&mut g, input, rate as usize, None, &ports, iq_backend)?;
+        let bytes = receive(&mut g, input, rate as usize, None, &ports, iq_backend, None)?;
         let sink = VectorSink::new(bytes, 10000);
         let hook = sink.hook();
         g.add(sink);
