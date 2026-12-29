@@ -4,8 +4,7 @@ use rustradio::blocks::{KissDecode, KissFrame, NCMap, NrziEncode, PduToStream, R
 use rustradio::graph::GraphBuildExt;
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::{
-    NCReadStream, NCWriteStream, ReadStream, Tag, TagValue, WriteStream, new_nocopy_stream,
-    new_stream,
+    NCReadStream, NCWriteStream, ReadStream, StreamWait, Tag, TagValue, new_nocopy_stream,
 };
 use rustradio::{Result, Sample};
 
@@ -30,129 +29,149 @@ fn port(tags: &[rustradio::stream::Tag]) -> Option<usize> {
     })
 }
 
-pub(super) const BURST_LENGTH: &str = "tx_burst_length";
+#[cfg(any(feature = "soapysdr", test))]
+pub(super) use rustradio::pdu_to_stream::TAG_START as BURST_LENGTH;
 
-/// Route port-tagged KISS payloads to the modulators in arrival order.
-/// Emit device-rate audio or I/Q with a `BURST_LENGTH` sample count on
-/// the first sample of each burst.
-pub(super) fn serialize<T: Sample>(
+/// Route KISS payloads to persistent modulators and stream complete
+/// device-rate audio or I/Q bursts from whichever branch is ready.
+pub(super) fn transmit<T: Sample>(
     g: &mut MTGraph,
     input: NCReadStream<Vec<u8>>,
     ports: &[Port],
     rate: usize,
     backend: impl Fn(ModemKind) -> &'static Backend<T>,
 ) -> Result<ReadStream<T>> {
-    let mut branches = Vec::new();
+    let mut outputs = Vec::new();
+    let mut inputs = Vec::new();
     let mut routes = [None; 16];
     for (kind, group) in port_groups(ports) {
         for (port, _) in &group {
-            routes[usize::from(*port)] = Some(branches.len());
+            routes[usize::from(*port)] = Some(outputs.len());
         }
         let (packets, reader) = new_nocopy_stream();
-        let samples = (backend(kind).tx)(g, reader, rate, &group[0].1)?;
-        branches.push(Branch { packets, samples });
+        inputs.push((backend(kind).tx)(g, reader, rate, &group[0].1)?);
+        outputs.push(packets);
     }
-    let (output, reader) = new_stream()?;
-    g.add(Serialize {
+    g.add(DispatchPackets {
         routes,
-        branches,
         input,
-        output,
-        active: None,
-        pending: Vec::new(),
-        offset: 0,
+        outputs,
+        pending: None,
     });
-    Ok(reader)
+    let (output, bursts) = new_nocopy_stream();
+    g.add(MergeBursts {
+        inputs,
+        output,
+        next: 0,
+    });
+    Ok(blockchain![g, bursts, PduToStream::new(bursts)?])
 }
 
-/// The mux’s input and output handles for one persistent transmit branch.
-struct Branch<T: Sample> {
-    packets: NCWriteStream<Vec<u8>>,
-    samples: NCReadStream<Vec<T>>,
-}
-
-/// Dispatch one packet at a time so a faster branch cannot overtake a slower
-/// one. Keep the active waveform across partial output writes.
-struct Serialize<T: Sample> {
+/// Route KISS payloads by port and hold one packet when its branch is full.
+struct DispatchPackets {
     routes: [Option<usize>; 16],
-    branches: Vec<Branch<T>>,
     input: NCReadStream<Vec<u8>>,
-    output: WriteStream<T>,
-    active: Option<usize>,
-    pending: Vec<T>,
-    offset: usize,
+    outputs: Vec<NCWriteStream<Vec<u8>>>,
+    pending: Option<(usize, Vec<u8>)>,
 }
 
-impl<T: Sample> BlockName for Serialize<T> {
+impl BlockName for DispatchPackets {
     fn block_name(&self) -> &'static str {
-        "SerializeModemBursts"
+        "DispatchModemPackets"
     }
 
     fn input_stream_ids(&self) -> Vec<usize> {
-        std::iter::once(self.input.id())
-            .chain(self.branches.iter().map(|branch| branch.samples.id()))
-            .collect()
+        vec![self.input.id()]
     }
 
     fn output_stream_ids(&self) -> Vec<usize> {
-        std::iter::once(self.output.id())
-            .chain(self.branches.iter().map(|branch| branch.packets.id()))
-            .collect()
+        self.outputs.iter().map(NCWriteStream::id).collect()
     }
 }
 
-impl<T: Sample> BlockEOF for Serialize<T> {
+impl BlockEOF for DispatchPackets {
     fn eof(&mut self) -> bool {
-        self.active.is_none() && self.offset == self.pending.len() && self.input.eof()
+        self.pending.is_none() && self.input.eof()
     }
 }
 
-impl<T: Sample> Block for Serialize<T> {
+impl Block for DispatchPackets {
     fn work(&mut self) -> Result<BlockRet<'_>> {
-        let mut output = self.output.write_buf()?;
-        if output.is_empty() {
-            return Ok(BlockRet::WaitForStream(&self.output, 1));
-        }
-        if self.offset == self.pending.len() {
-            if let Some(index) = self.active {
-                let branch = &self.branches[index];
-                let Some((samples, _)) = branch.samples.pop() else {
-                    if branch.samples.eof() {
-                        return Err(rustradio::Error::msg(
-                            "modulator closed before producing a burst",
-                        ));
-                    }
-                    return Ok(BlockRet::WaitForStream(&branch.samples, 1));
-                };
-                self.pending = samples;
-                self.offset = 0;
-                self.active = None;
-            } else {
+        let (index, packet) = match self.pending.take() {
+            Some(pending) => pending,
+            None => {
                 let Some((packet, tags)) = self.input.pop() else {
                     return Ok(BlockRet::WaitForStream(&self.input, 1));
                 };
                 let Some(index) = port(&tags).and_then(|port| self.routes[port]) else {
                     return Ok(BlockRet::Again);
                 };
-                self.branches[index].packets.push(packet, []);
-                self.active = Some(index);
+                (index, packet)
+            }
+        };
+        let output = &self.outputs[index];
+        if output.closed() {
+            return Err(rustradio::Error::msg(
+                "modulator closed before accepting a packet",
+            ));
+        }
+        if output.remaining() == 0 {
+            self.pending = Some((index, packet));
+            return Ok(BlockRet::WaitForStream(output, 1));
+        }
+        output.push(packet, []);
+        Ok(BlockRet::Again)
+    }
+}
+
+/// Forward complete waveform vectors, polling ready branches round-robin.
+struct MergeBursts<T: Sample> {
+    inputs: Vec<NCReadStream<Vec<T>>>,
+    output: NCWriteStream<Vec<T>>,
+    next: usize,
+}
+
+impl<T: Sample> BlockName for MergeBursts<T> {
+    fn block_name(&self) -> &'static str {
+        "MergeModemBursts"
+    }
+
+    fn input_stream_ids(&self) -> Vec<usize> {
+        self.inputs.iter().map(NCReadStream::id).collect()
+    }
+
+    fn output_stream_ids(&self) -> Vec<usize> {
+        vec![self.output.id()]
+    }
+}
+
+impl<T: Sample> BlockEOF for MergeBursts<T> {
+    fn eof(&mut self) -> bool {
+        self.inputs.iter().all(NCReadStream::eof)
+    }
+}
+
+impl<T: Sample> Block for MergeBursts<T> {
+    fn work(&mut self) -> Result<BlockRet<'_>> {
+        if self.output.remaining() == 0 {
+            return Ok(BlockRet::WaitForStream(&self.output, 1));
+        }
+        for offset in 0..self.inputs.len() {
+            let index = (self.next + offset) % self.inputs.len();
+            if let Some((samples, _)) = self.inputs[index].pop() {
+                self.output.push(samples, []);
+                self.next = (index + 1) % self.inputs.len();
                 return Ok(BlockRet::Again);
             }
         }
-        let count = output.len().min(self.pending.len() - self.offset);
-        output.slice()[..count].copy_from_slice(&self.pending[self.offset..self.offset + count]);
-        let tags = if self.offset == 0 {
-            vec![Tag::new(
-                0,
-                BURST_LENGTH,
-                TagValue::U64(self.pending.len() as u64),
-            )]
+        if self.eof() {
+            Ok(BlockRet::EOF)
+        } else if let [input] = self.inputs.as_slice() {
+            Ok(BlockRet::WaitForStream(input, 1))
         } else {
-            Vec::new()
-        };
-        output.produce(count, &tags);
-        self.offset += count;
-        Ok(BlockRet::Again)
+            // Waiting on one branch would hide ready bursts on the others.
+            Ok(BlockRet::Pending)
+        }
     }
 }
 
@@ -327,6 +346,98 @@ pub(super) fn filter_input<T: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn port_tag(port: u64) -> [Tag; 1] {
+        [Tag::new(0, "KissDecode:port", TagValue::U64(port))]
+    }
+
+    #[test]
+    fn dispatcher_respects_backpressure_and_drains_pending_packet() -> Result<()> {
+        let (incoming, input) = new_nocopy_stream();
+        let (branch, packets) = new_nocopy_stream();
+        while branch.remaining() != 0 {
+            branch.push(vec![1], []);
+        }
+        incoming.push(vec![2], port_tag(0));
+        incoming.push(vec![3], port_tag(1));
+        drop(incoming);
+
+        let mut routes = [None; 16];
+        routes[0] = Some(0);
+        let mut dispatcher = DispatchPackets {
+            routes,
+            input,
+            outputs: vec![branch],
+            pending: None,
+        };
+        assert!(matches!(dispatcher.work()?, BlockRet::WaitForStream(_, 1)));
+        assert!(!dispatcher.eof());
+        assert_eq!(packets.pop().unwrap().0, [1]);
+        assert!(matches!(dispatcher.work()?, BlockRet::Again));
+        assert!(matches!(dispatcher.work()?, BlockRet::Again));
+        assert!(dispatcher.eof());
+        drop(dispatcher);
+
+        let mut last = Vec::new();
+        while let Some((packet, _)) = packets.pop() {
+            last = packet;
+        }
+        assert_eq!(last, [2]);
+        assert!(packets.eof());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_burst_passes_waiting_branch_and_keeps_its_samples_together() -> Result<()> {
+        let (slow, slow_input) = new_nocopy_stream();
+        let (fast, fast_input) = new_nocopy_stream();
+        let (output, waveforms) = new_nocopy_stream();
+        let mut merger = MergeBursts {
+            inputs: vec![slow_input, fast_input],
+            output,
+            next: 0,
+        };
+        let (mut flatten, samples) = PduToStream::new(waveforms)?;
+        let capacity = samples.capacity();
+
+        assert!(matches!(merger.work()?, BlockRet::Pending));
+        fast.push(vec![2u8; capacity + 1], []);
+        drop(fast);
+        assert!(matches!(merger.work()?, BlockRet::Again));
+        flatten.work()?;
+        let first = samples.read_buf()?;
+        assert_eq!(first.len(), capacity);
+        assert!(first.iter().all(|&sample| sample == 2));
+        let starts: Vec<_> = first
+            .tags()
+            .filter(|tag| tag.key() == BURST_LENGTH)
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].pos(), 0);
+        assert_eq!(starts[0].val(), &TagValue::U64((capacity + 1) as u64));
+        first.consume_discard_tags(capacity);
+        assert!(!merger.eof());
+
+        slow.push(vec![1, 1], []);
+        drop(slow);
+        assert!(matches!(merger.work()?, BlockRet::Again));
+        assert!(merger.eof());
+        drop(merger);
+        assert!(!flatten.eof());
+        flatten.work()?;
+        let tail = samples.read_buf()?;
+        assert_eq!(tail.slice(), &[2, 1, 1]);
+        let starts: Vec<_> = tail
+            .tags()
+            .filter(|tag| tag.key() == BURST_LENGTH)
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].pos(), 1);
+        assert_eq!(starts[0].val(), &TagValue::U64(2));
+        tail.consume_discard_tags(3);
+        assert!(flatten.eof());
+        Ok(())
+    }
 
     #[test]
     fn burst_lengths_carry_fractional_resampler_phase() {

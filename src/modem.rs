@@ -562,7 +562,7 @@ fn run_session(
     let output = match &config.device {
         Device::Audio(audio) => {
             let rate = audio.sample_rate_hz.unwrap_or(DEFAULT_AUDIO_RATE) as usize;
-            let tx = tx::serialize(g, packets, &config.ports, rate, audio_backend)?;
+            let tx = tx::transmit(g, packets, &config.ports, rate, audio_backend)?;
             let transmit = (!audio.full_duplex).then(busy::Transmit::default);
             let (rx, busy) =
                 connect_audio(g, audio, capture, config.rigctld.as_ref(), tx, transmit)?;
@@ -572,7 +572,7 @@ fn run_session(
             #[cfg(feature = "soapysdr")]
             {
                 let rate = sdr.sample_rate_hz.unwrap_or(DEFAULT_IQ_SAMPLE_RATE) as usize;
-                let tx = tx::serialize(g, packets, &config.ports, rate, iq_backend)?;
+                let tx = tx::transmit(g, packets, &config.ports, rate, iq_backend)?;
                 let transmit = Some(busy::Transmit::default());
                 let (rx, busy) = connect_sdr(g, sdr, tx, config.rigctld.as_ref(), transmit)?;
                 receive(g, rx, rate, busy, &config.ports, iq_backend)?
@@ -713,7 +713,7 @@ mod tests {
         let (source, input) = VectorSource::new(bytes)?;
         g.add(source);
         let packets = tx::packets(&mut g, input);
-        let samples = tx::serialize(&mut g, packets, ports, rate as usize, build)?;
+        let samples = tx::transmit(&mut g, packets, ports, rate as usize, build)?;
         let sink = VectorSink::new(samples, 1_000_000);
         let hook = sink.hook();
         g.add(sink);
@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_audio_bursts_are_serialized_and_decoded_on_their_ports() -> Result<()> {
+    fn mixed_audio_bursts_decode_on_their_ports() -> Result<()> {
         let ports = [
             (0, Modem::default()),
             (1, Modem::g3ruh()),
@@ -767,15 +767,6 @@ mod tests {
         let rate = 48000;
         let frames = [0, 1, 2].map(|port| kiss_on_port(&packet(), port));
         let both = modulate_with(frames.concat(), rate, &ports, audio_backend)?;
-        let mut expected_samples = Vec::new();
-        for (index, frame) in frames.iter().enumerate() {
-            let mut samples = modulate_with(frame.clone(), rate, &ports, audio_backend)?;
-            if index + 1 != frames.len() {
-                samples.truncate(samples.len() - rate as usize / 2);
-            }
-            expected_samples.extend(samples);
-        }
-        assert_eq!(both, expected_samples);
         let bytes = demodulate_ports(both, rate, &ports, false)?;
         let mut decoded: Vec<_> = bytes
             .split(|&byte| byte == 0xc0)
