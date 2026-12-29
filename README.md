@@ -110,3 +110,12 @@ gh release download bell202-fixtures-v1 --repo ThomasHabets/rrmodem \
 sha256sum --check .github/bell202.sha256
 cargo test --locked --all-features modem::tests::bell202_recordings -- --ignored --exact --nocapture
 ```
+
+The test writes one raw AX.25 packet per file under `target/gb7cip/`.
+Numbering starts at `0001` for each recording. The bytes exclude KISS
+framing and the AX.25 FCS. To inspect the first packet from each recording, run
+
+```sh
+hexdump -C target/gb7cip/received1-0001.bin
+hexdump -C target/gb7cip/received2-0001.bin
+```

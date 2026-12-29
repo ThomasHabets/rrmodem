@@ -850,11 +850,12 @@ mod tests {
     #[test]
     #[ignore = "requires the bell202-fixtures-v1 recordings (see README)"]
     fn bell202_recordings() -> Result<()> {
-        for (file, samples, expected) in [
-            ("received1.au", 2_588_340, 2),
-            ("received2.au", 2_185_147, 4),
-        ] {
-            let au = std::fs::read(file).with_context(|| format!("reading {file}"))?;
+        let dir = std::path::Path::new("target/gb7cip");
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        for (name, samples, expected) in [("received1", 2_588_340, 2), ("received2", 2_185_147, 4)]
+        {
+            let file = format!("{name}.au");
+            let au = std::fs::read(&file).with_context(|| format!("reading {file}"))?;
             // RustRadio writes a 28-byte AU header and big-endian mono PCM16.
             assert_eq!(au.len(), 28 + 2 * samples, "{file} sample count");
             assert_eq!(&au[..4], b".snd", "{file} AU magic");
@@ -868,11 +869,20 @@ mod tests {
                 .map(|&s| Float::from(i16::from_be_bytes(s)) / Float::from(i16::MAX))
                 .collect();
             let wire = demodulate(audio, 48000)?;
-            // KISS escapes embedded frame delimiters. Busy reports are disabled.
-            let frames = wire
-                .split(|&byte| byte == 0xc0)
-                .filter(|f| !f.is_empty())
-                .count();
+            // Decode the KISS wire bytes back into unescaped AX.25 packets.
+            let mut g = MTGraph::new();
+            let input = blockchain![g, prev, VectorSource::new(wire)?];
+            let packets = tx::packets(&mut g, input);
+            g.run()?;
+
+            let mut frames = 0;
+            while let Some((packet, _)) = packets.pop() {
+                frames += 1;
+                let path = dir.join(format!("{name}-{frames:04}.bin"));
+                std::fs::write(&path, &packet)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                println!("{} ({} bytes)", path.display(), packet.len());
+            }
             println!("{file} decoded {frames} packets from {samples} samples");
             assert_eq!(frames, expected, "{file} decoded packet count");
         }
