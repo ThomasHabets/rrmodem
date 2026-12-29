@@ -268,6 +268,11 @@ pub(super) mod tests {
         let capture = Capture::create(&path, &ports)?;
         assert!(Capture::create(&path, &ports).is_err());
         let mut samples = transmit(&capture, &ports)?;
+        // Give both ports a measurable residual. An ideal tone can fit
+        // exactly, leaving zero noise power and an undefined SNR.
+        for sample in samples.iter_mut().step_by(2) {
+            *sample += 0.001;
+        }
         samples.resize(samples.len() + 24000, 0.0);
         let mut graph = MTGraph::new();
         let (source, samples) = VectorSource::new(samples)?;

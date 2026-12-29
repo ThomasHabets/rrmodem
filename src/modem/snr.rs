@@ -3,11 +3,11 @@
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
 
-use rustradio::blocks::Map;
+use rustradio::block::{Block, BlockRet};
 use rustradio::graph::GraphBuildExt;
 use rustradio::mtgraph::MTGraph;
-use rustradio::stream::{ReadStream, Tag, TagValue};
-use rustradio::{Float, Sample};
+use rustradio::stream::{self, ReadStream, Tag, TagValue, WriteStream};
+use rustradio::{Float, Sample, rustradio_macros};
 
 use crate::config::Bell103Tones;
 
@@ -15,6 +15,76 @@ const SIGNAL: &str = "rrmodem:audio_signal";
 const NOISE: &str = "rrmodem:audio_noise";
 const M2: &str = "rrmodem:iq_m2";
 const M4: &str = "rrmodem:iq_m4";
+
+#[derive(rustradio_macros::Block)]
+#[rustradio(bound = "T: Sample", bound = "F: Fn(&[T]) -> [f64; 2] + Send")]
+struct PacketSnr<T, F> {
+    #[rustradio(in)]
+    src: ReadStream<T>,
+    #[rustradio(out, sample_rate = "self.src.sample_rate()")]
+    dst: WriteStream<T>,
+    length: usize,
+    delay: usize,
+    keys: [&'static str; 2],
+    estimate: F,
+    partial: Vec<T>,
+    pending: VecDeque<(u64, [f64; 2])>,
+    pos: u64,
+}
+
+impl<T: Sample, F: Fn(&[T]) -> [f64; 2] + Send> Block for PacketSnr<T, F> {
+    fn work(&mut self) -> rustradio::Result<BlockRet<'_>> {
+        let input = self.src.read_buf()?;
+        if input.is_empty() {
+            return Ok(BlockRet::WaitForStream(&self.src, 1));
+        }
+        let mut output = self.dst.write_buf()?;
+        if output.is_empty() {
+            return Ok(BlockRet::WaitForStream(&self.dst, 1));
+        }
+        let n = input.len().min(output.len());
+        let mut samples = &input.slice()[..n];
+        output.slice()[..n].copy_from_slice(samples);
+        let end = self.pos + n as u64;
+        // Only copy windows split across scheduler calls.
+        while !samples.is_empty() {
+            let take = (self.length - self.partial.len()).min(samples.len());
+            let (part, rest) = samples.split_at(take);
+            samples = rest;
+            let window = if take == self.length {
+                part
+            } else {
+                self.partial.extend_from_slice(part);
+                if self.partial.len() < self.length {
+                    break;
+                }
+                &self.partial
+            };
+            let last = end - samples.len() as u64 - 1;
+            self.pending
+                .push_back((last + self.delay as u64, (self.estimate)(window)));
+            self.partial.clear();
+        }
+        let mut tags = input.consume(n);
+        let inherited = !tags.is_empty();
+        while let Some((at, values)) = self.pending.pop_front_if(|(at, _)| *at < end) {
+            for (key, value) in self.keys.into_iter().zip(values) {
+                // Preserve f64 precision when subtracting nearly equal moments.
+                tags.push(Tag::new(
+                    (at - self.pos) as usize,
+                    key,
+                    TagValue::U64(value.to_bits()),
+                ));
+            }
+        }
+        if inherited {
+            tags.sort_by_key(Tag::pos);
+        }
+        self.pos = end;
+        output.produce(n, tags);
+        Ok(BlockRet::Again)
+    }
+}
 
 /// Pass samples through unchanged. Tag the last sample of each eight-symbol
 /// window, shifted by the downstream detector's latency. The window clock
@@ -27,25 +97,19 @@ fn measure<T: Sample>(
     keys: [&'static str; 2],
     estimate: impl Fn(&[T]) -> [f64; 2] + Send + 'static,
 ) -> rustradio::Result<ReadStream<T>> {
-    let mut window = Vec::with_capacity(length);
-    let mut pending = VecDeque::new();
-    let mut pos = 0u64;
-    let (block, output) = Map::new(input, "PacketSnr", move |sample, mut tags| {
-        window.push(sample);
-        if window.len() == length {
-            pending.push_back((pos + delay as u64, estimate(&window)));
-            window.clear();
-        }
-        if pending.front().is_some_and(|&(at, _)| at == pos) {
-            let (_, values) = pending.pop_front().unwrap();
-            for (key, value) in keys.into_iter().zip(values) {
-                // Preserve f64 precision when subtracting nearly equal moments.
-                tags.push(Tag::new(0, key, TagValue::U64(value.to_bits())));
-            }
-        }
-        pos += 1;
-        (sample, tags)
-    })?;
+    let (dst, output) = stream::new_stream()?;
+    let block = PacketSnr {
+        src: input,
+        dst,
+        length,
+        delay,
+        keys,
+        estimate,
+        partial: Vec::with_capacity(length),
+        pending: VecDeque::new(),
+        pos: 0,
+    }
+    .with_output_metadata();
     g.add(block);
     Ok(output)
 }
@@ -125,37 +189,93 @@ fn levels(x: &[Float]) -> [f64; 2] {
 }
 
 struct ToneFit {
-    sps: f64,
-    basis: [Vec<(f64, f64)>; 2],
+    edges: [usize; 65],
+    basis: Vec<[f64; 4]>,
+    projections: [[Projection; 2]; 56],
+}
+
+// Coefficients of the quadratic form for the fitted energy. A symbol
+// need not span whole cycles, so sine and cosine can be correlated.
+#[derive(Clone, Copy)]
+struct Projection {
+    sin: f64,
+    cross: f64,
+    cos: f64,
+}
+
+impl Projection {
+    fn new(basis: &[[f64; 4]], tone: usize) -> Self {
+        let (mut ss, mut cc, mut sc) = (0., 0., 0.);
+        for row in basis {
+            let (s, c) = (row[2 * tone], row[2 * tone + 1]);
+            ss += s * s;
+            cc += c * c;
+            sc += s * c;
+        }
+        let det = ss * cc - sc * sc;
+        Self {
+            sin: cc / det,
+            cross: -2. * sc / det,
+            cos: ss / det,
+        }
+    }
+
+    fn energy(self, s: f64, c: f64) -> f64 {
+        self.sin * s * s + self.cross * s * c + self.cos * c * c
+    }
 }
 
 impl ToneFit {
     fn new(rate: usize, sps: f64, tones: Bell103Tones) -> Self {
-        let basis = [tones.mark, tones.space].map(|hz| {
-            (0..sps.ceil() as usize)
-                .map(|i| (TAU * hz * i as f64 / rate as f64).sin_cos())
-                .collect()
+        // Eight candidate symbol phases, each separated by 1/8 symbol.
+        let edges = std::array::from_fn(|i| (i as f64 * sps / 8.).round() as usize);
+        let basis: Vec<_> = (0..edges[64])
+            .map(|i| {
+                let phase = TAU * i as f64 / rate as f64;
+                let (ms, mc) = (phase * tones.mark).sin_cos();
+                let (ss, sc) = (phase * tones.space).sin_cos();
+                [ms, mc, ss, sc]
+            })
+            .collect();
+        let projections = std::array::from_fn(|i| {
+            let symbol = &basis[edges[i]..edges[i + 8]];
+            std::array::from_fn(|tone| Projection::new(symbol, tone))
         });
-        Self { sps, basis }
+        Self {
+            edges,
+            basis,
+            projections,
+        }
     }
 
-    /// Search timing independently of the decoder. Seven complete symbols
-    /// fit at every trial offset. Fit arbitrary phase and gain per symbol.
+    /// Accumulate both tone correlations once. Each trial symbol spans
+    /// eight intervals, so subtract the running sums at its two edges.
+    /// Fitting both quadratures makes the choice of phase origin arbitrary.
     fn energies(&self, x: &[Float]) -> [f64; 2] {
+        let mut sums = [[0.; 5]; 65];
+        for (i, edges) in self.edges.windows(2).enumerate() {
+            let mut sum = sums[i];
+            let range = edges[0]..edges[1];
+            for (&sample, basis) in x[range.clone()].iter().zip(&self.basis[range]) {
+                let v = f64::from(sample);
+                for j in 0..4 {
+                    sum[j] += v * basis[j];
+                }
+                sum[4] += v * v;
+            }
+            sums[i + 1] = sum;
+        }
         let mut best = [0., f64::INFINITY];
         for phase in 0..8 {
-            let edge = |i: usize| ((i as f64 + phase as f64 / 8.) * self.sps).round() as usize;
             let mut signal = 0.;
-            let mut total = 0.;
-            for i in 0..7 {
-                let symbol = &x[edge(i)..edge(i + 1)];
-                total += symbol.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
-                signal += self
-                    .basis
-                    .iter()
-                    .map(|b| projection(symbol, b))
-                    .fold(0., f64::max);
+            for i in (phase..56).step_by(8) {
+                let [mark, space] = self.projections[i];
+                let diff = |j: usize| sums[i + 8][j] - sums[i][j];
+                signal += mark
+                    .energy(diff(0), diff(1))
+                    .max(space.energy(diff(2), diff(3)));
             }
+            let total = sums[phase + 56][4] - sums[phase][4];
             let noise = (total - signal).max(0.);
             if noise < best[1] {
                 best = [signal, noise];
@@ -163,20 +283,6 @@ impl ToneFit {
         }
         best
     }
-}
-
-/// Least-squares projection onto sine and cosine. A symbol need not span an
-/// integer number of cycles, so the basis vectors need not be orthogonal.
-fn projection(x: &[Float], basis: &[(f64, f64)]) -> f64 {
-    let (mut ss, mut cc, mut sc, mut xs, mut xc) = (0., 0., 0., 0., 0.);
-    for (&v, &(s, c)) in x.iter().zip(basis) {
-        ss += s * s;
-        cc += c * c;
-        sc += s * c;
-        xs += f64::from(v) * s;
-        xc += f64::from(v) * c;
-    }
-    (cc * xs * xs + ss * xc * xc - 2. * sc * xs * xc) / (ss * cc - sc * sc)
 }
 
 #[derive(Clone, Copy, Default)]
