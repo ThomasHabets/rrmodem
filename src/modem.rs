@@ -111,7 +111,17 @@ fn resample<T: rustradio::Sample>(
     prev: ReadStream<T>,
     rate: usize,
 ) -> Result<ReadStream<T>> {
-    if rate == RX_RATE {
+    resample_to(g, prev, rate, RX_RATE)
+}
+
+/// Change the sample rate from `rate` to `target` Hz, preserving the waveform type.
+fn resample_to<T: rustradio::Sample>(
+    g: &mut MTGraph,
+    prev: ReadStream<T>,
+    rate: usize,
+    target: usize,
+) -> Result<ReadStream<T>> {
+    if rate == target {
         return Ok(prev);
     }
     Ok(blockchain![
@@ -119,7 +129,7 @@ fn resample<T: rustradio::Sample>(
         prev,
         RationalResampler::builder()
             .deci(rate)
-            .interp(RX_RATE)
+            .interp(target)
             .build(prev)?
     ])
 }
@@ -830,6 +840,24 @@ mod tests {
             let audio = modulate(bytes.clone(), rate)?;
             assert_eq!(demodulate(audio, rate)?, bytes, "sample rate {rate}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bell202_with_deemphasis_and_noise() -> Result<()> {
+        let bytes = kiss(&packet());
+        let mut audio = modulate(bytes.clone(), 48000)?;
+        // Add repeatable broadband noise before the receiver's one-pole
+        // de-emphasis filter, which attenuates the upper tone more.
+        let mut seed = 12345u32;
+        let mut filtered = 0.0;
+        for x in &mut audio {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = seed as i32 as Float / i32::MAX as Float;
+            filtered += 0.05 * (*x + 0.5 * noise - filtered);
+            *x = filtered;
+        }
+        assert_eq!(demodulate(audio, 48000)?, bytes);
         Ok(())
     }
 

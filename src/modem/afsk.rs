@@ -19,6 +19,8 @@ use super::tx::{collect, resample_symbols};
 use super::{Backend, Builders, Port, Received, ax25};
 use crate::config::{Bell103Tones, Modem};
 
+mod bell202;
+
 const IQ_FM_DEVIATION: f64 = 5000.0;
 
 /// Recover the two AFSK tones and center the discriminator output around zero
@@ -192,7 +194,7 @@ fn receive_direct_fsk(
             )?
         )?,
     ];
-    decode(g, prev, ports)
+    decode(g, prev, RX_RATE, ports)
 }
 
 fn receive_audio(
@@ -201,6 +203,13 @@ fn receive_audio(
     rate: usize,
     ports: &[&Port],
 ) -> anyhow::Result<Received> {
+    if matches!(ports[0].1, Modem::Bell202(_)) && rate >= bell202::MIN_RATE {
+        let input = super::resample_to(g, input, rate, bell202::RATE)?;
+        let symbols = blockchain![g, input, bell202::Detector::new(input)?];
+        return decode(g, symbols, bell202::RATE, ports);
+    }
+    // Bell 103 and lower-rate Bell 202 inputs use the frequency discriminator.
+    // The coherent detector failed Bell 202 round trips at 8 and 16 kHz.
     let input = super::resample(g, input, rate)?;
     receive_baseband(g, input, ports)
 }
@@ -231,12 +240,13 @@ fn receive_baseband(
         1100.0
     };
     let symbols = prepare_rx(g, input, center, cutoff)?;
-    decode(g, symbols, ports)
+    decode(g, symbols, RX_RATE, ports)
 }
 
 fn decode(
     g: &mut MTGraph,
     mut symbols: ReadStream<Float>,
+    rate: usize,
     ports: &[&Port],
 ) -> anyhow::Result<Received> {
     let settings = &ports[0].1;
@@ -247,7 +257,7 @@ fn decode(
     ax25::receive(
         g,
         symbols,
-        RX_RATE,
+        rate,
         settings.kind().baud(),
         ports,
         |port| match &port.1 {
