@@ -20,6 +20,9 @@ message Config {
 
   // error/warn/info/debug/trace log level.
   optional string verbosity = 5;
+
+  // Optional listen address for RustRadio stream and graph observation.
+  optional string grpc_listen = 6;
 }
 
 // Hardware device.

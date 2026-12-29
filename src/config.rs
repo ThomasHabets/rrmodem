@@ -22,6 +22,7 @@ pub(crate) struct Config {
     pub rigctld: Option<Rigctld>,
     pub ports: Vec<(u8, Modem)>,
     pub verbose: usize,
+    pub grpc_listen: Option<String>,
 }
 
 /// Per-port modem settings, selected by the config’s modem variant.
@@ -300,6 +301,7 @@ fn parse(text: &str) -> Result<Config> {
         rigctld: raw.rigctld,
         ports,
         verbose,
+        grpc_listen: raw.grpc_listen,
     })
 }
 
@@ -328,6 +330,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_optional_grpc_listener() -> Result<()> {
+        let config = include_str!("../example-configs/audio.conf");
+        assert_eq!(parse(config)?.grpc_listen, None);
+        let config = parse(&format!("{config}\ngrpc_listen: \"127.0.0.1:50051\""))?;
+        assert_eq!(config.grpc_listen.as_deref(), Some("127.0.0.1:50051"));
+        Ok(())
+    }
 
     #[test]
     fn examples_and_feature_checks() -> Result<()> {

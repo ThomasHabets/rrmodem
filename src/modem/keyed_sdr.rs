@@ -124,6 +124,10 @@ impl<I> BlockName for Sink<I> {
     fn block_name(&self) -> &'static str {
         "RigctldSoapySdrSink"
     }
+
+    fn input_stream_ids(&self) -> Vec<usize> {
+        vec![self.input.id()]
+    }
 }
 
 impl<I> BlockEOF for Sink<I> {

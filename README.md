@@ -119,3 +119,27 @@ framing and the AX.25 FCS. To inspect the first packet from each recording, run
 hexdump -C target/gb7cip/received1-0001.bin
 hexdump -C target/gb7cip/received2-0001.bin
 ```
+
+## Observe live streams and graph topology
+
+Build with `--features unstable` and add an address to the top-level config.
+
+```text
+grpc_listen: "127.0.0.1:50051"
+```
+
+RustRadio serves gRPC, HTTP, and WebSocket on this address without
+authentication. Use loopback for local inspection. Open
+`http://127.0.0.1:50051/iq/v1/streams` for the live stream catalog.
+Clients downloading observed streams must select `ALLOW_GAPS`.
+
+The listener stays up across KISS reconnects. The graph snapshot is published
+when the first modem session starts and updated for each new session. Export
+the latest snapshot using RustRadio's `rustradio-dot` tool with `unstable` enabled.
+
+```sh
+rustradio-dot http://127.0.0.1:50051 > graph.dot
+dot -Tsvg graph.dot -o graph.svg
+```
+
+A build without `unstable` logs an error and continues if `grpc_listen` is set.

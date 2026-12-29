@@ -87,6 +87,18 @@ impl<T: Sample> BlockName for Serialize<T> {
     fn block_name(&self) -> &'static str {
         "SerializeModemBursts"
     }
+
+    fn input_stream_ids(&self) -> Vec<usize> {
+        std::iter::once(self.input.id())
+            .chain(self.branches.iter().map(|branch| branch.samples.id()))
+            .collect()
+    }
+
+    fn output_stream_ids(&self) -> Vec<usize> {
+        std::iter::once(self.output.id())
+            .chain(self.branches.iter().map(|branch| branch.packets.id()))
+            .collect()
+    }
 }
 
 impl<T: Sample> BlockEOF for Serialize<T> {
@@ -174,6 +186,14 @@ struct Collect<T: Sample> {
 impl<T: Sample> BlockName for Collect<T> {
     fn block_name(&self) -> &'static str {
         "CollectModemBurst"
+    }
+
+    fn input_stream_ids(&self) -> Vec<usize> {
+        vec![self.input.id()]
+    }
+
+    fn output_stream_ids(&self) -> Vec<usize> {
+        vec![self.output.id()]
     }
 }
 

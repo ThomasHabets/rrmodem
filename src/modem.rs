@@ -25,6 +25,8 @@ mod ax25;
 mod busy;
 mod capture;
 mod g3ruh;
+#[cfg(feature = "unstable")]
+mod grpc;
 mod tx;
 
 #[cfg(feature = "soapysdr")]
@@ -247,6 +249,14 @@ impl BlockName for ReceivePackets {
     fn block_name(&self) -> &'static str {
         "ReceivePackets"
     }
+
+    fn input_stream_ids(&self) -> Vec<usize> {
+        self.inputs.iter().map(|(_, stream)| stream.id()).collect()
+    }
+
+    fn output_stream_ids(&self) -> Vec<usize> {
+        vec![self.output.id()]
+    }
 }
 
 impl BlockEOF for ReceivePackets {
@@ -443,6 +453,13 @@ pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Re
     #[cfg(feature = "soapysdr")]
     soapysdr::configure_logging();
 
+    #[cfg(not(feature = "unstable"))]
+    if let Some(address) = &config.grpc_listen {
+        log::error!(
+            "Ignoring grpc_listen {address}: rrmodem was built without --features unstable"
+        );
+    }
+
     let stop = rustradio::graph::CancellationToken::new();
     let active = std::sync::Arc::new(std::sync::Mutex::new(
         None::<rustradio::graph::CancellationToken>,
@@ -464,6 +481,13 @@ pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Re
         })?;
     }
 
+    #[cfg(feature = "unstable")]
+    let observer = config
+        .grpc_listen
+        .as_deref()
+        .map(grpc::Listener::start)
+        .transpose()?;
+
     let capture = capture_path.map(capture::Capture::create).transpose()?;
     let session = |io| {
         let mut graph = MTGraph::new();
@@ -473,7 +497,14 @@ pub(crate) fn run(config: &Config, capture_path: Option<&std::path::Path>) -> Re
         if stop.is_canceled() {
             graph.cancel_token().cancel();
         }
-        let result = run_session(config, capture.as_ref(), io, &mut graph);
+        let result = run_session(
+            config,
+            capture.as_ref(),
+            io,
+            &mut graph,
+            #[cfg(feature = "unstable")]
+            observer.as_ref(),
+        );
         *active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -521,6 +552,7 @@ fn run_session(
     capture: Option<&capture::Capture>,
     io: KissIo,
     g: &mut MTGraph,
+    #[cfg(feature = "unstable")] observer: Option<&grpc::Listener>,
 ) -> Result<()> {
     info!("Setting up device");
     let (kiss, rx) = io;
@@ -553,6 +585,10 @@ fn run_session(
         }
     };
     g.add(WriterSink::new(output, kiss));
+    #[cfg(feature = "unstable")]
+    if let Some(observer) = observer {
+        observer.register_graph(g)?;
+    }
     g.run()?;
     println!("{}", g.generate_stats().expect("failed to generate stats"));
     Ok(())
