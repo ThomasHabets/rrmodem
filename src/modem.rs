@@ -848,6 +848,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the bell202-fixtures-v1 recordings (see README)"]
+    fn bell202_recordings() -> Result<()> {
+        for (file, samples, expected) in [
+            ("received1.au", 2_588_340, 2),
+            ("received2.au", 2_185_147, 4),
+        ] {
+            let au = std::fs::read(file).with_context(|| format!("reading {file}"))?;
+            // RustRadio writes a 28-byte AU header and big-endian mono PCM16.
+            assert_eq!(au.len(), 28 + 2 * samples, "{file} sample count");
+            assert_eq!(&au[..4], b".snd", "{file} AU magic");
+            assert_eq!(&au[4..8], &28u32.to_be_bytes(), "{file} data offset");
+            assert_eq!(&au[12..16], &3u32.to_be_bytes(), "{file} encoding");
+            assert_eq!(&au[16..20], &48000u32.to_be_bytes(), "{file} sample rate");
+            assert_eq!(&au[20..24], &1u32.to_be_bytes(), "{file} channels");
+            let (pcm, _) = au[28..].as_chunks::<2>();
+            let audio = pcm
+                .iter()
+                .map(|&s| Float::from(i16::from_be_bytes(s)) / Float::from(i16::MAX))
+                .collect();
+            let wire = demodulate(audio, 48000)?;
+            // KISS escapes embedded frame delimiters. Busy reports are disabled.
+            let frames = wire
+                .split(|&byte| byte == 0xc0)
+                .filter(|f| !f.is_empty())
+                .count();
+            println!("{file} decoded {frames} packets from {samples} samples");
+            assert_eq!(frames, expected, "{file} decoded packet count");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bell202_with_deemphasis_and_noise() -> Result<()> {
         let bytes = kiss(&packet());
         let mut audio = modulate(bytes.clone(), 48000)?;

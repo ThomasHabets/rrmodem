@@ -96,3 +96,17 @@ Dire Wolf's input and Dire Wolf's output to rrmodem's input. Set `input` and
 sample rate on both sides. Configure Dire Wolf for `MODEM 1200` and a separate
 KISS TCP address. Send an AX.25 packet through either modem's KISS port zero
 and read the decoded packet from the other modem.
+
+## Bell 202 recording test
+
+On push, CI replays two 48 kHz mono PCM16 AU recordings through the audio
+receiver. It expects exactly two packets from `received1.au` and four from
+`received2.au`. To reproduce the check from the repository root, download
+the recordings once and run the test.
+
+```sh
+gh release download bell202-fixtures-v1 --repo ThomasHabets/rrmodem \
+  --pattern received1.au --pattern received2.au
+sha256sum --check .github/bell202.sha256
+cargo test --locked --all-features modem::tests::bell202_recordings -- --ignored --exact --nocapture
+```

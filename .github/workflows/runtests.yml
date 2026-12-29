@@ -35,3 +35,17 @@ jobs:
       run:  sudo apt-get install -y libsoapysdr-dev libjack-dev libasound-dev libpipewire-0.3-dev protobuf-compiler libprotobuf-dev
     - name: Run tickbox
       run: NODIFF=true tickbox --dir tickbox/pre-commit --disable-tui --max-concurrency=1
+    - name: Download Bell 202 recordings
+      if: github.event_name == 'push'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release download bell202-fixtures-v1 --repo "$GITHUB_REPOSITORY" \
+          --pattern received1.au --pattern received2.au
+        sha256sum --check .github/bell202.sha256
+    - name: Check Bell 202 packet counts
+      if: github.event_name == 'push'
+      env:
+        CARGO_TARGET_DIR: target/tickbox
+        RUSTFLAGS: --deny warnings
+      run: cargo test --locked --all-features modem::tests::bell202_recordings -- --ignored --exact --nocapture
