@@ -11,14 +11,14 @@ use super::Port;
 
 #[derive(Clone, Copy)]
 pub(super) enum Direction {
-    Rx,
+    Rx(super::snr::Snr),
     Tx,
 }
 
 impl Direction {
     fn metadata(self) -> (&'static str, u32) {
         match self {
-            Self::Rx => ("rx", 1),
+            Self::Rx(_) => ("rx", 1),
             Self::Tx => ("tx", 2),
         }
     }
@@ -88,7 +88,11 @@ impl Capture {
             return;
         };
         let (label, flags) = direction.metadata();
-        let comment = format!("direction={label} {}", self.0.ports[port]);
+        let mut comment = format!("direction={label} {}", self.0.ports[port]);
+        if let Direction::Rx(snr) = direction {
+            use std::fmt::Write as _;
+            write!(comment, "{snr}").expect("formatting into a String");
+        }
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -146,7 +150,7 @@ fn write_block(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use rustradio::Float;
     use rustradio::blocks::{VectorSink, VectorSource};
     use rustradio::graph::{GraphBuildExt, GraphRunner};
@@ -198,6 +202,20 @@ mod tests {
             bytes = &bytes[len..];
         }
         blocks
+    }
+
+    pub(in crate::modem) fn comments(bytes: &[u8]) -> Vec<&str> {
+        blocks(bytes)
+            .into_iter()
+            .filter(|(kind, _)| *kind == 6)
+            .map(|(_, body)| {
+                let offset = 20 + (u32_at(body, 12) as usize).next_multiple_of(4);
+                assert_eq!(&body[offset..offset + 2], &1u16.to_le_bytes());
+                let len =
+                    u16::from_le_bytes(body[offset + 2..offset + 4].try_into().unwrap()) as usize;
+                std::str::from_utf8(&body[offset + 4..offset + 4 + len]).unwrap()
+            })
+            .collect()
     }
 
     fn check_packet(body: &[u8], direction: u32) -> &str {
@@ -286,13 +304,16 @@ mod tests {
         );
         let mut rx = [check_packet(blocks[3].1, 1), check_packet(blocks[4].1, 1)];
         rx.sort_unstable();
+        let values = rx.map(|comment| comment.split_once(" audio_snr_db=").unwrap());
         assert_eq!(
-            rx,
+            values.map(|(prefix, _)| prefix),
             [
                 "direction=rx kiss_port=0 modem=bell202",
                 "direction=rx kiss_port=2 modem=bell202"
             ]
         );
+        assert_eq!(values[0].1, values[1].1);
+        assert!(values[0].1.parse::<f64>()?.is_finite());
         assert_eq!(
             check_packet(blocks[5].1, 2),
             "direction=tx kiss_port=3 modem=bell103 mark_hz=1270 space_hz=1070"

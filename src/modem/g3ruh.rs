@@ -18,7 +18,7 @@ use super::tx::{collect, resample_symbols};
 use anyhow::Result;
 use rustradio::window::WindowType;
 
-use super::{Backend, Builders, Port, Received, ax25};
+use super::{Backend, Builders, Port, Received, ax25, snr};
 use crate::config::{Modem, ModemKind};
 
 const TX_CUTOFF: Float = 8800.0;
@@ -154,6 +154,7 @@ fn receive_audio(
     ports: &[&Port],
 ) -> Result<Received> {
     let symbols = filter_audio_rx(g, input, rate)?;
+    let symbols = snr::audio(g, symbols, rate, ModemKind::G3ruh.baud(), 0, None)?;
     receive_baseband(g, symbols, rate, ports)
 }
 
@@ -166,8 +167,11 @@ fn receive_iq(
     ports: &[&Port],
 ) -> Result<Received> {
     let input = filter_iq_rx(g, input, rate)?;
+    let baud = ModemKind::G3ruh.baud();
     let prev = super::resample(g, input, rate)?;
+    let prev = snr::iq(g, prev, baud, 0)?;
     let prev = blockchain![g, prev, QuadratureDemod::new(prev, 1.0)?];
+    let prev = snr::audio(g, prev, super::RX_RATE, baud, 0, None)?;
     receive_baseband(g, prev, super::RX_RATE, ports)
 }
 

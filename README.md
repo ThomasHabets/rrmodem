@@ -62,6 +62,22 @@ modulator, so a queued packet can appear even if transmission is interrupted.
 If a capture write fails, rrmodem logs the error, disables packet capture,
 and continues running.
 
+RX comments include estimated `audio_snr_db` for audio and SDR inputs.
+SDR packets also include `iq_snr_db`, measured just before FM demodulation.
+When packet capture is off, the same estimates are available in debug logs.
+For example, a packet might have the following comment.
+
+```text
+direction=rx kiss_port=0 modem=bell202 iq_snr_db=17.3 audio_snr_db=12.1
+```
+
+The audio estimate fits the Bell tones or the two baseband levels for
+G3RUH and direct-FSK Bell 103. It counts distortion and interference as
+noise. The I/Q estimate assumes constant-envelope FM with additive
+Gaussian noise. Both use samples from the packet, so neither requires
+an unsquelched idle interval. Receiver filtering and gain changes can
+affect the estimates. A field is omitted if its estimate is undefined.
+
 ## Example config
 
 In addition to [the example-configs directory][example-configs/].

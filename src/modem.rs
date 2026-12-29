@@ -28,6 +28,7 @@ mod g3ruh;
 #[cfg(feature = "unstable")]
 mod grpc;
 mod packet_capture;
+mod snr;
 mod tx;
 
 #[cfg(feature = "soapysdr")]
@@ -294,8 +295,14 @@ impl Block for ReceivePackets {
             let index = (self.next + offset) % self.inputs.len();
             let (port, input) = &self.inputs[index];
             if let Some((packet, mut tags)) = input.pop() {
+                let snr = snr::Snr::take(&mut tags);
+                log::debug!("Packet RX kiss_port={port}{snr}");
                 if let Some(capture) = &self.capture {
-                    capture.record(packet_capture::Direction::Rx, usize::from(*port), &packet);
+                    capture.record(
+                        packet_capture::Direction::Rx(snr),
+                        usize::from(*port),
+                        &packet,
+                    );
                 }
                 tags.insert(
                     0,
@@ -805,6 +812,105 @@ mod tests {
         Ok(result)
     }
 
+    fn captured_rx<T: rustradio::Sample>(
+        samples: Vec<T>,
+        rate: u32,
+        ports: &[Port],
+        backend: impl Fn(ModemKind) -> &'static Backend<T>,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rx.pcapng");
+        let capture = packet_capture::Capture::create(&path, ports)?;
+        let mut g = MTGraph::new();
+        let input = blockchain![g, prev, VectorSource::new(samples)?];
+        let bytes = receive(
+            &mut g,
+            input,
+            rate as usize,
+            None,
+            ports,
+            backend,
+            Some(&capture),
+        )?;
+        let sink = VectorSink::new(bytes, 10000);
+        let hook = sink.hook();
+        g.add(sink);
+        g.run()?;
+        let comments = packet_capture::tests::comments(&std::fs::read(path)?)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        Ok((hook.data().samples().to_vec(), comments))
+    }
+
+    fn snr_value(comment: &str, key: &str) -> f64 {
+        let value = comment
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {comment}"));
+        assert_eq!(value.split_once('.').unwrap().1.len(), 1);
+        let db = value.parse::<f64>().unwrap();
+        assert!(db.is_finite());
+        db
+    }
+
+    #[test]
+    fn capture_snr_domains() -> Result<()> {
+        let wire = kiss(&packet());
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            0.001 * seed as i32 as Float / i32::MAX as Float
+        };
+        for modem in [Modem::default(), bell103(1070., 1270.), Modem::g3ruh()] {
+            let ports = [(0, modem)];
+            let mut iq = modulate_with(wire.clone(), DEFAULT_IQ_SAMPLE_RATE, &ports, iq_backend)?;
+            for x in &mut iq {
+                *x += rustradio::Complex::new(noise(), noise());
+            }
+            let (bytes, comments) = captured_rx(iq, DEFAULT_IQ_SAMPLE_RATE, &ports, iq_backend)?;
+            assert_eq!(bytes, wire);
+            assert_eq!(comments.len(), 1);
+            snr_value(&comments[0], "iq_snr_db=");
+            snr_value(&comments[0], "audio_snr_db=");
+            let mut audio = modulate_with(wire.clone(), 48000, &ports, audio_backend)?;
+            for x in &mut audio {
+                *x += noise();
+            }
+            let (bytes, comments) = captured_rx(audio, 48000, &ports, audio_backend)?;
+            assert_eq!(bytes, wire);
+            assert_eq!(comments.len(), 1);
+            snr_value(&comments[0], "audio_snr_db=");
+            assert!(!comments[0].contains("iq_snr_db="));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_snr_tracks_each_burst() -> Result<()> {
+        let wire = kiss(&packet());
+        let mut audio = Vec::new();
+        let mut seed = 4321u32;
+        for db in [25., 10.] {
+            let mut burst = modulate(wire.clone(), 48000)?;
+            // A 0.5 peak sinusoid has power 1/8. Uniform [-1,1] noise has power 1/3.
+            let gain = (3. / 8.0_f32).sqrt() * 10_f32.powf(-db / 20.);
+            for x in &mut burst {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x += gain * seed as i32 as Float / i32::MAX as Float;
+            }
+            audio.extend(burst);
+        }
+        let (bytes, comments) = captured_rx(audio, 48000, &[(0, Modem::default())], audio_backend)?;
+        assert_eq!(bytes, wire.repeat(2));
+        assert_eq!(comments.len(), 2);
+        for (comment, expected) in comments.iter().zip([25., 10.]) {
+            let db = snr_value(comment, "audio_snr_db=");
+            assert!((db - expected).abs() < 2., "{comment}");
+        }
+        Ok(())
+    }
+
     fn mixed_ports() -> [(u8, Modem); 2] {
         [(0, Modem::default()), (1, Modem::g3ruh())]
     }
@@ -1026,7 +1132,13 @@ mod tests {
                 .iter()
                 .map(|&s| Float::from(i16::from_be_bytes(s)) / Float::from(i16::MAX))
                 .collect();
-            let wire = demodulate(audio, 48000)?;
+            let (wire, comments) =
+                captured_rx(audio, 48000, &[(0, Modem::default())], audio_backend)?;
+            assert_eq!(comments.len(), expected);
+            for comment in comments {
+                println!("{name} {comment}");
+                snr_value(&comment, "audio_snr_db=");
+            }
             // Decode the KISS wire bytes back into unescaped AX.25 packets.
             let mut g = MTGraph::new();
             let input = blockchain![g, prev, VectorSource::new(wire)?];

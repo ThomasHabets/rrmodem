@@ -18,6 +18,8 @@ pub(super) const MIN_RATE: usize = 2200 * PHASES;
 // The effective history is about 25 symbols. Decide after 16 symbols.
 const DECAY: Float = 0.96;
 const DELAY: usize = 16;
+// advance() scores the preceding symbol and decisions begin in the next buffer.
+pub(super) const LATENCY: usize = (DELAY + 2) * SPS;
 
 #[derive(Clone, Copy, Default)]
 struct Path {

@@ -16,7 +16,7 @@ use super::RX_RATE;
 #[cfg(any(feature = "soapysdr", test))]
 use super::tx::IF_RATE;
 use super::tx::{collect, resample_symbols};
-use super::{Backend, Builders, Port, Received, ax25};
+use super::{Backend, Builders, Port, Received, ax25, snr};
 use crate::config::{Bell103Tones, Modem};
 
 mod bell202;
@@ -29,7 +29,7 @@ fn prepare_rx(
     g: &mut MTGraph,
     prev: ReadStream<Float>,
     center_freq: Float,
-    cutoff: Float,
+    taps: &[Float],
 ) -> anyhow::Result<ReadStream<Float>> {
     let rate = RX_RATE as Float;
     let prev = blockchain![
@@ -37,15 +37,7 @@ fn prepare_rx(
         prev,
         Hilbert::new(prev, 65, &rustradio::window::WindowType::Hamming)?,
         QuadratureDemod::new(prev, 1.0)?,
-        FftFilterFloat::new(
-            prev,
-            &rustradio::fir::low_pass(
-                rate,
-                cutoff,
-                100.0,
-                &rustradio::window::WindowType::Hamming,
-            )?
-        )?,
+        FftFilterFloat::new(prev, taps)?,
         add_const(prev, -center_freq * 2.0 * std::f32::consts::PI / rate)?,
     ];
     Ok(prev)
@@ -184,21 +176,14 @@ fn receive_direct_fsk(
     rate: usize,
     ports: &[&Port],
 ) -> anyhow::Result<Received> {
+    let taps = rx_taps(450.)?;
+    let delay = taps.len() / 2;
+    let baud = ports[0].1.kind().baud();
     let prev = super::resample(g, input, rate)?;
-    let prev = blockchain![
-        g,
-        prev,
-        QuadratureDemod::new(prev, 1.0)?,
-        FftFilterFloat::new(
-            prev,
-            &rustradio::fir::low_pass(
-                RX_RATE as Float,
-                450.0,
-                100.0,
-                &rustradio::window::WindowType::Hamming,
-            )?
-        )?,
-    ];
+    let prev = snr::iq(g, prev, baud, delay)?;
+    let prev = blockchain![g, prev, QuadratureDemod::new(prev, 1.0)?];
+    let prev = snr::audio(g, prev, RX_RATE, baud, delay, None)?;
+    let prev = blockchain![g, prev, FftFilterFloat::new(prev, &taps)?];
     decode(g, prev, RX_RATE, ports)
 }
 
@@ -211,13 +196,30 @@ fn receive_audio(
 ) -> anyhow::Result<Received> {
     if matches!(ports[0].1, Modem::Bell202(_)) && rate >= bell202::MIN_RATE {
         let input = super::resample_to(g, input, rate, bell202::RATE)?;
+        let input = snr::audio(
+            g,
+            input,
+            bell202::RATE,
+            ports[0].1.kind().baud(),
+            bell202::LATENCY,
+            Some(tones(&ports[0].1)),
+        )?;
         let symbols = blockchain![g, input, bell202::Detector::new(input)?];
         return decode(g, symbols, bell202::RATE, ports);
     }
     // Bell 103 and lower-rate Bell 202 inputs use the frequency discriminator.
     // The coherent detector failed Bell 202 round trips at 8 and 16 kHz.
     let input = super::resample(g, input, rate)?;
-    receive_baseband(g, input, ports)
+    receive_baseband(
+        g,
+        input,
+        ports,
+        rx_taps(if ports[0].1.tones().is_some() {
+            450.
+        } else {
+            1100.
+        })?,
+    )
 }
 
 /// FM-demodulate device-rate I/Q to recover Bell 202 audio before detecting its tones.
@@ -228,9 +230,28 @@ fn receive_iq(
     rate: usize,
     ports: &[&Port],
 ) -> anyhow::Result<Received> {
+    let taps = rx_taps(1100.)?;
     let prev = super::resample(g, input, rate)?;
+    let prev = snr::iq(
+        g,
+        prev,
+        ports[0].1.kind().baud(),
+        HILBERT_DELAY + taps.len() / 2,
+    )?;
     let prev = blockchain![g, prev, QuadratureDemod::new(prev, 1.0)?];
-    receive_baseband(g, prev, ports)
+    receive_baseband(g, prev, ports, taps)
+}
+
+// RustRadio's 65-tap Hilbert indexes sample 32 in a 65-sample history.
+const HILBERT_DELAY: usize = 33;
+
+fn rx_taps(cutoff: Float) -> Result<Box<[Float]>> {
+    rustradio::fir::low_pass(
+        RX_RATE as Float,
+        cutoff,
+        100.,
+        &rustradio::window::WindowType::Hamming,
+    )
 }
 
 /// Take real AFSK audio at `RX_RATE` from a sound card or the SDR FM discriminator.
@@ -238,16 +259,20 @@ fn receive_baseband(
     g: &mut MTGraph,
     input: ReadStream<Float>,
     ports: &[&Port],
+    taps: Box<[Float]>,
 ) -> anyhow::Result<Received> {
     let settings = &ports[0].1;
     let tones = tones(settings);
     let center = ((tones.space + tones.mark) / 2.0) as Float;
-    let cutoff = if settings.tones().is_some() {
-        450.0
-    } else {
-        1100.0
-    };
-    let symbols = prepare_rx(g, input, center, cutoff)?;
+    let input = snr::audio(
+        g,
+        input,
+        RX_RATE,
+        settings.kind().baud(),
+        HILBERT_DELAY + taps.len() / 2,
+        Some(tones),
+    )?;
+    let symbols = prepare_rx(g, input, center, &taps)?;
     decode(g, symbols, RX_RATE, ports)
 }
 
