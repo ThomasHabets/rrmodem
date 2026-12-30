@@ -3,8 +3,7 @@ use std::io::{Read, Write};
 
 use anyhow::{Context, Result};
 use log::info;
-use rustradio::Float;
-use rustradio::block::{Block, BlockEOF, BlockMetadata, BlockRet};
+use rustradio::block::{Block, BlockEOF, BlockRet};
 use rustradio::blockchain;
 #[cfg(feature = "audio")]
 use rustradio::blocks::{AudioSink, AudioSource};
@@ -17,6 +16,7 @@ use rustradio::graph::{GraphBuild, GraphBuildExt, GraphRunner, GraphStats};
 use rustradio::mtgraph::MTGraph;
 use rustradio::stream::ReadStream;
 use rustradio::stream::{NCReadStream, NCWriteStream, Tag, TagValue};
+use rustradio::{Float, rustradio_macros};
 
 #[cfg(any(feature = "soapysdr", test))]
 use crate::DEFAULT_IQ_SAMPLE_RATE;
@@ -247,13 +247,9 @@ fn receive<T: rustradio::Sample>(
     }
     let input = input.with_name(name(last.0, &last.1));
     inputs.extend((backend(last.0).rx)(g, input, rate, &last.1)?);
-    let (output, packets) = rustradio::stream::new_nocopy_stream();
-    g.add(ReceivePackets {
-        inputs,
-        output,
-        next: 0,
-        capture: capture.cloned(),
-    });
+    let (ports, inputs) = inputs.into_iter().unzip();
+    let (receiver, packets) = ReceivePackets::new(inputs, ports, capture.cloned());
+    g.add(receiver);
     let (encoder, prev) = KissEncode::new(packets);
     let encoder = match busy {
         Some(busy) => encoder.with_busy(busy),
@@ -264,56 +260,43 @@ fn receive<T: rustradio::Sample>(
 }
 
 /// Merge ready packets round-robin and label them with their logical KISS ports.
+#[derive(rustradio_macros::Block)]
+#[rustradio(new)]
 struct ReceivePackets {
-    inputs: Vec<(u8, NCReadStream<Vec<u8>>)>,
-    output: NCWriteStream<Vec<u8>>,
+    #[rustradio(in)]
+    inputs: Vec<NCReadStream<Vec<u8>>>,
+    // Port numbers are in the same order as the decoder streams.
+    ports: Vec<u8>,
+    #[rustradio(out)]
+    dst: NCWriteStream<Vec<u8>>,
+    #[rustradio(default)]
     next: usize,
     capture: Option<packet_capture::Capture>,
 }
 
-impl BlockMetadata for ReceivePackets {
-    fn block_name(&self) -> &'static str {
-        "ReceivePackets"
-    }
-
-    fn input_stream_ids(&self) -> Vec<usize> {
-        self.inputs.iter().map(|(_, stream)| stream.id()).collect()
-    }
-
-    fn output_stream_ids(&self) -> Vec<usize> {
-        vec![self.output.id()]
-    }
-}
-
-impl BlockEOF for ReceivePackets {
-    fn eof(&mut self) -> bool {
-        self.inputs.iter().all(|(_, input)| input.eof())
-    }
-}
-
 impl Block for ReceivePackets {
     fn work(&mut self) -> rustradio::Result<BlockRet<'_>> {
-        if self.output.remaining() == 0 {
-            return Ok(BlockRet::WaitForStream(&self.output, 1));
+        if self.dst.remaining() == 0 {
+            return Ok(BlockRet::WaitForStream(&self.dst, 1));
         }
         for offset in 0..self.inputs.len() {
             let index = (self.next + offset) % self.inputs.len();
-            let (port, input) = &self.inputs[index];
-            if let Some((packet, mut tags)) = input.pop() {
+            if let Some((packet, mut tags)) = self.inputs[index].pop() {
+                let port = self.ports[index];
                 let snr = snr::Snr::take(&mut tags);
                 log::debug!("Packet RX kiss_port={port}{snr}");
                 if let Some(capture) = &self.capture {
                     capture.record(
                         packet_capture::Direction::Rx(snr),
-                        usize::from(*port),
+                        usize::from(port),
                         &packet,
                     );
                 }
                 tags.insert(
                     0,
-                    Tag::new(0, "KissEncode:port", TagValue::U64((*port).into())),
+                    Tag::new(0, "KissEncode:port", TagValue::U64(port.into())),
                 );
-                self.output.push(packet, tags);
+                self.dst.push(packet, tags);
                 self.next = (index + 1) % self.inputs.len();
                 return Ok(BlockRet::Again);
             }
@@ -321,7 +304,7 @@ impl Block for ReceivePackets {
         if self.eof() {
             Ok(BlockRet::EOF)
         } else if self.inputs.len() == 1 {
-            Ok(BlockRet::WaitForStream(&self.inputs[0].1, 1))
+            Ok(BlockRet::WaitForStream(&self.inputs[0], 1))
         } else {
             // The API doesn't support waiting for "any of these".
             Ok(BlockRet::Pending)
