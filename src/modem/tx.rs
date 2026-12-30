@@ -1,4 +1,4 @@
-use rustradio::block::{Block, BlockEOF, BlockMetadata, BlockRet};
+use rustradio::block::{Block, BlockEOF, BlockRet};
 use rustradio::blockchain;
 use rustradio::blocks::{KissDecode, KissFrame, NCMap, NrziEncode, PduToStream, RationalResampler};
 use rustradio::graph::GraphBuildExt;
@@ -190,26 +190,24 @@ impl Rate {
 }
 
 /// Assemble samples across read windows until a tagged waveform is complete.
+#[derive(rustradio_macros::Block)]
+#[rustradio(new, custom_name, noeof)]
 struct Collect<T: Sample> {
+    #[rustradio(in)]
     input: ReadStream<T>,
-    output: NCWriteStream<Vec<T>>,
+    #[rustradio(out)]
+    dst: NCWriteStream<Vec<T>>,
     marker: &'static str,
     rates: Vec<Rate>,
+    #[rustradio(default)]
     remaining: usize,
+    #[rustradio(default)]
     samples: Vec<T>,
 }
 
-impl<T: Sample> BlockMetadata for Collect<T> {
-    fn block_name(&self) -> &'static str {
+impl<T: Sample> Collect<T> {
+    fn custom_name(&self) -> &'static str {
         "CollectModemBurst"
-    }
-
-    fn input_stream_ids(&self) -> Vec<usize> {
-        vec![self.input.id()]
-    }
-
-    fn output_stream_ids(&self) -> Vec<usize> {
-        vec![self.output.id()]
     }
 }
 
@@ -221,8 +219,8 @@ impl<T: Sample> BlockEOF for Collect<T> {
 
 impl<T: Sample> Block for Collect<T> {
     fn work(&mut self) -> Result<BlockRet<'_>> {
-        if self.output.remaining() == 0 {
-            return Ok(BlockRet::WaitForStream(&self.output, 1));
+        if self.dst.remaining() == 0 {
+            return Ok(BlockRet::WaitForStream(&self.dst, 1));
         }
         let window = self.input.read_buf()?;
         if window.is_empty() {
@@ -252,7 +250,7 @@ impl<T: Sample> Block for Collect<T> {
         window.consume_discard_tags(start + count);
         self.remaining -= count;
         if self.remaining == 0 {
-            self.output.push(std::mem::take(&mut self.samples), []);
+            self.dst.push(std::mem::take(&mut self.samples), []);
         }
         Ok(BlockRet::Again)
     }
@@ -266,22 +264,16 @@ pub(super) fn collect<T: Sample>(
     marker: &'static str,
     ratios: &[(usize, usize)],
 ) -> NCReadStream<Vec<T>> {
-    let (output, reader) = new_nocopy_stream();
-    g.add(Collect {
-        input,
-        output,
-        marker,
-        rates: ratios
-            .iter()
-            .map(|&(input, output)| Rate {
-                input,
-                output,
-                phase: 0,
-            })
-            .collect(),
-        remaining: 0,
-        samples: Vec::new(),
-    });
+    let rates = ratios
+        .iter()
+        .map(|&(input, output)| Rate {
+            input,
+            output,
+            phase: 0,
+        })
+        .collect();
+    let (collector, reader) = Collect::new(input, marker, rates);
+    g.add(collector);
     reader
 }
 

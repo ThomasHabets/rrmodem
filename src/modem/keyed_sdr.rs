@@ -1,10 +1,10 @@
 //! Transmit complete tagged I/Q bursts while an external radio is keyed.
 use std::time::{Duration, Instant};
 
-use rustradio::block::{Block, BlockEOF, BlockMetadata, BlockRet};
+use rustradio::block::{Block, BlockEOF, BlockRet};
 use rustradio::graph::CancellationToken;
 use rustradio::stream::{ReadStream, TagValue};
-use rustradio::{Complex, Error, Result};
+use rustradio::{Complex, Error, Result, rustradio_macros};
 use soapysdr::{Device, Direction, ErrorCode, TxStream};
 
 use super::{busy::Transmit, rigctld::Rigctld, tx::BURST_LENGTH};
@@ -38,7 +38,10 @@ pub(super) struct Radio {
     rig: Rigctld,
 }
 /// Consumes the mux’s tagged I/Q bursts and holds PTT through each burst and tail.
+#[derive(rustradio_macros::Block)]
+#[rustradio(custom_name, noeof)]
 pub(super) struct Sink<I = Radio> {
+    #[rustradio(in)]
     input: ReadStream<Complex>,
     io: I,
     lead: Duration,
@@ -120,17 +123,9 @@ impl BurstIo for Radio {
     }
 }
 
-impl<I> BlockMetadata for Sink<I> {
-    fn block_name(&self) -> &'static str {
+impl<I> Sink<I> {
+    fn custom_name(&self) -> &'static str {
         "RigctldSoapySdrSink"
-    }
-
-    fn input_stream_ids(&self) -> Vec<usize> {
-        vec![self.input.id()]
-    }
-
-    fn output_stream_ids(&self) -> Vec<usize> {
-        Vec::new()
     }
 }
 
