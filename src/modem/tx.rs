@@ -1,4 +1,4 @@
-use rustradio::block::{Block, BlockEOF, BlockName, BlockRet};
+use rustradio::block::{Block, BlockEOF, BlockMetadata, BlockRet};
 use rustradio::blockchain;
 use rustradio::blocks::{KissDecode, KissFrame, NCMap, NrziEncode, PduToStream, RationalResampler};
 use rustradio::graph::GraphBuildExt;
@@ -199,7 +199,7 @@ struct Collect<T: Sample> {
     samples: Vec<T>,
 }
 
-impl<T: Sample> BlockName for Collect<T> {
+impl<T: Sample> BlockMetadata for Collect<T> {
     fn block_name(&self) -> &'static str {
         "CollectModemBurst"
     }

@@ -4,11 +4,14 @@ use std::io::{Read, Write};
 use anyhow::{Context, Result};
 use log::info;
 use rustradio::Float;
-use rustradio::block::{Block, BlockEOF, BlockName, BlockRet};
+use rustradio::block::{Block, BlockEOF, BlockMetadata, BlockRet};
 use rustradio::blockchain;
+#[cfg(feature = "audio")]
+use rustradio::blocks::{AudioSink, AudioSource};
+#[cfg(feature = "soapysdr")]
+use rustradio::blocks::{FftFilter, SoapySdrSink, SoapySdrSource};
 use rustradio::blocks::{
-    AudioSink, AudioSource, FftFilter, KissEncode, PduToStream, RationalResampler, ReaderSource,
-    SoapySdrSink, SoapySdrSource, Tee, WriterSink,
+    KissEncode, PduToStream, RationalResampler, ReaderSource, Tee, WriterSink,
 };
 use rustradio::graph::{GraphBuild, GraphBuildExt, GraphRunner, GraphStats};
 use rustradio::mtgraph::MTGraph;
@@ -42,7 +45,9 @@ type KissIo = (Box<dyn Write + Send>, Box<dyn Read + Send>);
 mod kiss_hub;
 
 const RX_RATE: usize = 50000;
+#[cfg(feature = "audio")]
 const DEFAULT_PTT_LEAD: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(feature = "audio")]
 const DEFAULT_PTT_TAIL: std::time::Duration = std::time::Duration::from_millis(100);
 const DEFAULT_AUDIO_RATE: u32 = 48000;
 
@@ -266,7 +271,7 @@ struct ReceivePackets {
     capture: Option<packet_capture::Capture>,
 }
 
-impl BlockName for ReceivePackets {
+impl BlockMetadata for ReceivePackets {
     fn block_name(&self) -> &'static str {
         "ReceivePackets"
     }
@@ -915,6 +920,7 @@ mod tests {
         [(0, Modem::default()), (1, Modem::g3ruh())]
     }
 
+    #[cfg(feature = "unstable")]
     fn stream_name_matches(actual: &str, expected: &str) -> bool {
         // RustRadio appends a numeric suffix when another live graph uses the name.
         actual == expected
@@ -925,6 +931,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "unstable")]
     fn receive_topology_names_modem_and_port_streams() -> Result<()> {
         let ports = [
             (0, Modem::default()),
@@ -959,6 +966,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "unstable")]
     fn transmit_topology_names_modulator_connections() -> Result<()> {
         let ports = mixed_ports();
         let mut graph = MTGraph::new();

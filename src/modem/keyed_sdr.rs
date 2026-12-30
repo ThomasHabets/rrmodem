@@ -1,7 +1,7 @@
 //! Transmit complete tagged I/Q bursts while an external radio is keyed.
 use std::time::{Duration, Instant};
 
-use rustradio::block::{Block, BlockEOF, BlockName, BlockRet};
+use rustradio::block::{Block, BlockEOF, BlockMetadata, BlockRet};
 use rustradio::graph::CancellationToken;
 use rustradio::stream::{ReadStream, TagValue};
 use rustradio::{Complex, Error, Result};
@@ -120,13 +120,17 @@ impl BurstIo for Radio {
     }
 }
 
-impl<I> BlockName for Sink<I> {
+impl<I> BlockMetadata for Sink<I> {
     fn block_name(&self) -> &'static str {
         "RigctldSoapySdrSink"
     }
 
     fn input_stream_ids(&self) -> Vec<usize> {
         vec![self.input.id()]
+    }
+
+    fn output_stream_ids(&self) -> Vec<usize> {
+        Vec::new()
     }
 }
 

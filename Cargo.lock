@@ -2024,8 +2024,9 @@ dependencies = [
 
 [[package]]
 name = "rustradio"
-version = "0.21.2"
-source = "git+https://github.com/ThomasHabets/rustradio?rev=a553757badcb48f89779cb06612bdb2607b1dec9#a553757badcb48f89779cb06612bdb2607b1dec9"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0360abd64f48917e3be296048d46b5161f402dea4605a26b3c056a1aa3eb6d8b"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -2057,8 +2058,9 @@ dependencies = [
 
 [[package]]
 name = "rustradio_macros"
-version = "0.21.2"
-source = "git+https://github.com/ThomasHabets/rustradio?rev=a553757badcb48f89779cb06612bdb2607b1dec9#a553757badcb48f89779cb06612bdb2607b1dec9"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08d46967fbfc1ef55e246a6f6c031849f440779bfb4b03303e63652715a7b7d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2068,8 +2070,9 @@ dependencies = [
 
 [[package]]
 name = "rustradio_macros_code"
-version = "0.21.2"
-source = "git+https://github.com/ThomasHabets/rustradio?rev=a553757badcb48f89779cb06612bdb2607b1dec9#a553757badcb48f89779cb06612bdb2607b1dec9"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d6e507853bbaf83483401e09af66eb66d33b8a6fa493a48856672d02dd5b11c"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -19,7 +19,7 @@ log = "0.4"
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["text-format"] }
 nix = { version = "0.31", features = ["term"], optional = true }
-rustradio = "0.21.2"
+rustradio = "0.22.0"
 soapysdr = { version = "0.5.1", optional = true }
 stderrlog = "0.6"
 tokio = { version = "1.44", optional = true, features = ["rt-multi-thread", "net", "sync", "time"] }
@@ -43,6 +43,3 @@ unstable = ["rustradio/unstable", "dep:tokio"]
 
 [build-dependencies]
 prost-build = "0.14"
-
-[patch.crates-io]
-rustradio = { git = "https://github.com/ThomasHabets/rustradio", rev = "a553757badcb48f89779cb06612bdb2607b1dec9" }
