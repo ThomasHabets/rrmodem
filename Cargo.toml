@@ -43,3 +43,6 @@ unstable = ["rustradio/unstable", "dep:tokio"]
 
 [build-dependencies]
 prost-build = "0.14"
+
+[patch.crates-io]
+rustradio = { git = "https://github.com/ThomasHabets/rustradio", rev = "a553757badcb48f89779cb06612bdb2607b1dec9" }

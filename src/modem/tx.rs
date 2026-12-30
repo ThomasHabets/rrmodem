@@ -6,7 +6,7 @@ use rustradio::mtgraph::MTGraph;
 use rustradio::stream::{
     NCReadStream, NCWriteStream, ReadStream, StreamWait, Tag, TagValue, new_nocopy_stream,
 };
-use rustradio::{Result, Sample};
+use rustradio::{Result, Sample, rustradio_macros};
 
 use super::packet_capture::{Capture, Direction};
 use super::{Backend, Port, port_groups};
@@ -58,44 +58,34 @@ pub(super) fn transmit<T: Sample>(
         inputs.push(bursts.with_name(format!("{name}/waveform-bursts")));
         outputs.push(packets);
     }
-    g.add(DispatchPackets {
-        routes,
-        input,
-        outputs,
-        pending: None,
-        capture: capture.cloned(),
-    });
-    let (output, bursts) = new_nocopy_stream();
+    let mut dispatcher = DispatchPackets::new(input, routes, capture.cloned());
+    dispatcher.outputs = outputs;
+    dispatcher.init_outputs_metadata();
+    g.add(dispatcher);
+    let (merger, bursts) = MergeBursts::new(inputs);
     let bursts = bursts.with_name("tx/merged-waveform-bursts");
-    g.add(MergeBursts {
-        inputs,
-        output,
-        next: 0,
-    });
+    g.add(merger);
     let samples = blockchain![g, bursts, PduToStream::new(bursts)?];
     Ok(samples.with_name("tx/device-samples"))
 }
 
 /// Route KISS payloads by port and hold one packet when its branch is full.
+#[derive(rustradio_macros::Block)]
+#[rustradio(new, custom_name, noeof)]
 struct DispatchPackets {
     routes: [Option<usize>; 16],
+    #[rustradio(in)]
     input: NCReadStream<Vec<u8>>,
+    #[rustradio(out, default)]
     outputs: Vec<NCWriteStream<Vec<u8>>>,
+    #[rustradio(default)]
     pending: Option<(usize, Vec<u8>)>,
     capture: Option<Capture>,
 }
 
-impl BlockName for DispatchPackets {
-    fn block_name(&self) -> &'static str {
+impl DispatchPackets {
+    fn custom_name(&self) -> &'static str {
         "DispatchModemPackets"
-    }
-
-    fn input_stream_ids(&self) -> Vec<usize> {
-        vec![self.input.id()]
-    }
-
-    fn output_stream_ids(&self) -> Vec<usize> {
-        self.outputs.iter().map(NCWriteStream::id).collect()
     }
 }
 
@@ -141,41 +131,32 @@ impl Block for DispatchPackets {
 }
 
 /// Forward complete waveform vectors, polling ready branches round-robin.
+#[derive(rustradio_macros::Block)]
+#[rustradio(new, custom_name)]
 struct MergeBursts<T: Sample> {
+    #[rustradio(in)]
     inputs: Vec<NCReadStream<Vec<T>>>,
-    output: NCWriteStream<Vec<T>>,
+    #[rustradio(out)]
+    dst: NCWriteStream<Vec<T>>,
+    #[rustradio(default)]
     next: usize,
 }
 
-impl<T: Sample> BlockName for MergeBursts<T> {
-    fn block_name(&self) -> &'static str {
+impl<T: Sample> MergeBursts<T> {
+    fn custom_name(&self) -> &'static str {
         "MergeModemBursts"
-    }
-
-    fn input_stream_ids(&self) -> Vec<usize> {
-        self.inputs.iter().map(NCReadStream::id).collect()
-    }
-
-    fn output_stream_ids(&self) -> Vec<usize> {
-        vec![self.output.id()]
-    }
-}
-
-impl<T: Sample> BlockEOF for MergeBursts<T> {
-    fn eof(&mut self) -> bool {
-        self.inputs.iter().all(NCReadStream::eof)
     }
 }
 
 impl<T: Sample> Block for MergeBursts<T> {
     fn work(&mut self) -> Result<BlockRet<'_>> {
-        if self.output.remaining() == 0 {
-            return Ok(BlockRet::WaitForStream(&self.output, 1));
+        if self.dst.remaining() == 0 {
+            return Ok(BlockRet::WaitForStream(&self.dst, 1));
         }
         for offset in 0..self.inputs.len() {
             let index = (self.next + offset) % self.inputs.len();
             if let Some((samples, _)) = self.inputs[index].pop() {
-                self.output.push(samples, []);
+                self.dst.push(samples, []);
                 self.next = (index + 1) % self.inputs.len();
                 return Ok(BlockRet::Again);
             }
@@ -380,13 +361,8 @@ mod tests {
 
         let mut routes = [None; 16];
         routes[0] = Some(0);
-        let mut dispatcher = DispatchPackets {
-            routes,
-            input,
-            outputs: vec![branch],
-            pending: None,
-            capture: None,
-        };
+        let mut dispatcher = DispatchPackets::new(input, routes, None);
+        dispatcher.outputs.push(branch);
         assert!(matches!(dispatcher.work()?, BlockRet::WaitForStream(_, 1)));
         assert!(!dispatcher.eof());
         assert_eq!(packets.pop().unwrap().0, [1]);
@@ -408,12 +384,7 @@ mod tests {
     fn ready_burst_passes_waiting_branch_and_keeps_its_samples_together() -> Result<()> {
         let (slow, slow_input) = new_nocopy_stream();
         let (fast, fast_input) = new_nocopy_stream();
-        let (output, waveforms) = new_nocopy_stream();
-        let mut merger = MergeBursts {
-            inputs: vec![slow_input, fast_input],
-            output,
-            next: 0,
-        };
+        let (mut merger, waveforms) = MergeBursts::new(vec![slow_input, fast_input]);
         let (mut flatten, samples) = PduToStream::new(waveforms)?;
         let capacity = samples.capacity();
 
