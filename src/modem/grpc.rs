@@ -112,7 +112,9 @@ mod tests {
         let topology = fetch()?;
         assert_eq!(topology.blocks[1], "CollectModemBurst");
         assert!(topology.connections.iter().any(|edge| {
-            edge.source == 0 && edge.target == 1 && edge.stream_name == "grpc-test-samples"
+            edge.source == 0
+                && edge.target == 1
+                && edge.stream_info.as_ref().unwrap().name == "grpc-test-samples"
         }));
         assert!(
             listener

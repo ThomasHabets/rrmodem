@@ -938,10 +938,10 @@ mod tests {
             "rx/fanout/2",
         ] {
             assert!(
-                topology
-                    .connections
-                    .iter()
-                    .any(|edge| stream_name_matches(&edge.stream_name, name)),
+                topology.connections.iter().any(|edge| stream_name_matches(
+                    edge.stream_info.as_ref().unwrap().name(),
+                    name
+                )),
                 "{name}"
             );
         }
@@ -963,25 +963,23 @@ mod tests {
             let bursts = format!("tx/{modem}/port-{port}/waveform-bursts");
             assert!(
                 topology.connections.iter().any(|edge| {
-                    stream_name_matches(&edge.stream_name, &packets)
+                    stream_name_matches(edge.stream_info.as_ref().unwrap().name(), &packets)
                         && topology.blocks[edge.source] == "DispatchModemPackets"
                 }),
                 "{packets}"
             );
             assert!(
                 topology.connections.iter().any(|edge| {
-                    stream_name_matches(&edge.stream_name, &bursts)
+                    stream_name_matches(edge.stream_info.as_ref().unwrap().name(), &bursts)
                         && topology.blocks[edge.target] == "MergeModemBursts"
                 }),
                 "{bursts}"
             );
         }
-        assert!(
-            topology
-                .connections
-                .iter()
-                .any(|edge| stream_name_matches(&edge.stream_name, "tx/device-samples"))
-        );
+        assert!(topology.connections.iter().any(|edge| stream_name_matches(
+            edge.stream_info.as_ref().unwrap().name(),
+            "tx/device-samples"
+        )));
         Ok(())
     }
 
